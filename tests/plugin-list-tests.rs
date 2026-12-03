@@ -1,52 +1,9 @@
 use semver::Version;
 use serde_json::Value;
-use wasmedgeup::{
-    api::runtime_ge_015,
-    commands::plugin::list::platform_fallbacks,
-    system::{self, plugins::plugin_platform_key},
-};
+use wasmedgeup::system::{self, plugins::plugin_platform_key};
 
 const ASSET_PREFIX: &str = "WasmEdge-plugin-";
 const GH_RELEASE_TAG_API: &str = "https://api.github.com/repos/WasmEdge/WasmEdge/releases/tags";
-
-#[test]
-fn test_runtime_ge_015_cases() {
-    assert!(!runtime_ge_015("0.14.2"));
-    assert!(runtime_ge_015("0.15.0"));
-    assert!(runtime_ge_015("0.15.1"));
-    assert!(runtime_ge_015("1.0.0"));
-    assert!(runtime_ge_015("not-a-version"));
-    assert!(runtime_ge_015(""));
-}
-
-#[test]
-fn test_platform_fallbacks_ubuntu20_old_runtime() {
-    let out = platform_fallbacks("ubuntu20_04_x86_64", "0.14.2");
-    assert!(out.contains(&"ubuntu20_04_x86_64".to_string()));
-    assert!(out.contains(&"manylinux2014_x86_64".to_string()));
-    assert!(!out.contains(&"manylinux_2_28_x86_64".to_string()));
-}
-
-#[test]
-fn test_platform_fallbacks_ubuntu20_new_runtime() {
-    let out = platform_fallbacks("ubuntu20_04_x86_64", "0.15.0");
-    assert!(out.contains(&"ubuntu20_04_x86_64".to_string()));
-    assert!(out.contains(&"manylinux_2_28_x86_64".to_string()));
-}
-
-#[test]
-fn test_platform_fallbacks_ubuntu22_any_runtime() {
-    let out = platform_fallbacks("ubuntu22_04_x86_64", "0.14.2");
-    assert!(out.contains(&"ubuntu22_04_x86_64".to_string()));
-    assert!(out.contains(&"manylinux_2_28_x86_64".to_string()));
-}
-
-#[test]
-fn test_platform_fallbacks_manylinux2014_with_new_runtime() {
-    let out = platform_fallbacks("manylinux2014_x86_64", "0.16.0");
-    assert!(out.contains(&"manylinux2014_x86_64".to_string()));
-    assert!(out.contains(&"manylinux_2_28_x86_64".to_string()));
-}
 
 #[tokio::test]
 async fn test_github_assets_list_contains_expected_platform() {
@@ -85,14 +42,7 @@ async fn test_github_assets_list_contains_expected_platform() {
         }
     }
 
-    let candidates = platform_fallbacks(&platform, &runtime);
-    let mut matched = false;
-    for plat in &candidates {
-        if names.iter().any(|n| n.contains(plat)) {
-            matched = true;
-            break;
-        }
-    }
+    let matched = names.iter().any(|n| n.contains(&platform));
     assert!(
         matched || names.is_empty(),
         "Either matched a platform asset, or release has no plugin assets at all"

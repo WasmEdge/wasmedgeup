@@ -1,4 +1,4 @@
-use crate::api::{plugin_asset_url, runtime_ge_015, PluginAssetInfo, WasmEdgeApiClient};
+use crate::api::{plugin_asset_url, PluginAssetInfo, WasmEdgeApiClient};
 use crate::cli::{CommandContext, CommandExecutor};
 use crate::prelude::*;
 use crate::system;
@@ -7,11 +7,6 @@ use crate::system::spec::{CpuClass, CpuFeature, SystemSpec};
 use clap::Args;
 use std::cmp::Ordering;
 use std::collections::HashSet;
-
-const UBUNTU20_PREFIX: &str = "ubuntu20_04_";
-const UBUNTU22_PREFIX: &str = "ubuntu22_04_";
-const MANYLINUX2014_PREFIX: &str = "manylinux2014_";
-const MANYLINUX_2_28_PREFIX: &str = "manylinux_2_28_";
 
 #[derive(Debug, Args)]
 pub struct PluginListArgs {
@@ -62,24 +57,11 @@ impl CommandExecutor for PluginListArgs {
         let hints = PluginHints::from_spec(&spec);
         let assets = fetch_release_assets_or_warn(&ctx.client, &runtime).await;
         let candidates = collect_plugin_candidates(&assets, &runtime, &hints, self.name.as_deref());
-        let platform_candidates = platform_fallbacks(&platform, &runtime);
 
-        let mut rows = build_direct_rows(
-            &assets,
-            &runtime,
-            &platform_candidates,
-            self.name.as_deref(),
-        );
+        let mut rows = build_direct_rows(&assets, &runtime, &platform, self.name.as_deref());
 
         if rows.is_empty() && self.all {
-            rows = build_probe_rows(
-                &ctx.client,
-                &candidates,
-                &runtime,
-                &platform_candidates,
-                &hints,
-            )
-            .await?;
+            rows = build_probe_rows(&ctx.client, &candidates, &runtime, &platform, &hints).await?;
         }
 
         rows.sort_by(|a, b| match a.name.cmp(&b.name) {
@@ -166,17 +148,17 @@ fn collect_plugin_candidates(
 
 /// Rows derived directly from GitHub asset metadata — no network
 /// speculation. An asset qualifies when its tag matches `runtime`, its
-/// platform appears in `platform_candidates`, and it passes the name filter.
+/// platform is `platform`, and it passes the name filter.
 fn build_direct_rows(
     assets: &[PluginAssetInfo],
     runtime: &str,
-    platform_candidates: &[String],
+    platform: &str,
     name_filter: Option<&str>,
 ) -> Vec<Row> {
     assets
         .iter()
         .filter(|a| a.version == runtime)
-        .filter(|a| platform_candidates.contains(&a.platform))
+        .filter(|a| a.platform == platform)
         .filter(|a| match name_filter {
             Some(filter) => a.plugin == filter,
             None => true,
@@ -190,32 +172,30 @@ fn build_direct_rows(
 }
 
 /// When `--all` is set and no direct rows exist, probe speculative URLs
-/// (tar.gz + zip across every platform fallback) per candidate so the
-/// user sees which combinations exist and which don't.
+/// (tar.gz + zip for `platform`) per candidate so the user sees which
+/// combinations exist and which don't.
 async fn build_probe_rows(
     client: &WasmEdgeApiClient,
     candidates: &[String],
     runtime: &str,
-    platform_candidates: &[String],
+    platform: &str,
     hints: &PluginHints,
 ) -> Result<Vec<Row>> {
     let mut rows: Vec<Row> = Vec::new();
     for name in candidates {
         for probe in probes_for(name, hints) {
-            for plat in platform_candidates {
-                let url_targz = plugin_asset_url(probe, runtime, plat, false)?;
-                let url_zip = plugin_asset_url(probe, runtime, plat, true)?;
-                let available = client.head_ok(url_targz).await || client.head_ok(url_zip).await;
-                rows.push(Row {
-                    name: probe.to_string(),
-                    version: runtime.to_string(),
-                    status: if available {
-                        format!("available ({plat})")
-                    } else {
-                        format!("not found ({plat})")
-                    },
-                });
-            }
+            let url_targz = plugin_asset_url(probe, runtime, platform, false)?;
+            let url_zip = plugin_asset_url(probe, runtime, platform, true)?;
+            let available = client.head_ok(url_targz).await || client.head_ok(url_zip).await;
+            rows.push(Row {
+                name: probe.to_string(),
+                version: runtime.to_string(),
+                status: if available {
+                    format!("available ({platform})")
+                } else {
+                    format!("not found ({platform})")
+                },
+            });
         }
     }
     Ok(rows)
@@ -289,23 +269,4 @@ fn order_plugins(a: &str, b: &str, cuda: bool, noavx: bool) -> Ordering {
         3
     };
     rank(a).cmp(&rank(b)).then(a.cmp(b))
-}
-
-pub fn platform_fallbacks(primary: &str, runtime: &str) -> Vec<String> {
-    let rt_ge_015 = runtime_ge_015(runtime);
-    let mut out = vec![primary.to_string()];
-    if primary.starts_with(UBUNTU20_PREFIX) {
-        if rt_ge_015 {
-            out.push(primary.replacen(UBUNTU20_PREFIX, MANYLINUX_2_28_PREFIX, 1));
-        } else {
-            out.push(primary.replacen(UBUNTU20_PREFIX, MANYLINUX2014_PREFIX, 1));
-        }
-    } else if primary.starts_with(UBUNTU22_PREFIX) {
-        out.push(primary.replacen(UBUNTU22_PREFIX, MANYLINUX_2_28_PREFIX, 1));
-    } else if primary.starts_with(MANYLINUX2014_PREFIX) && rt_ge_015 {
-        out.push(primary.replacen(MANYLINUX2014_PREFIX, MANYLINUX_2_28_PREFIX, 1));
-    }
-    out.sort();
-    out.dedup();
-    out
 }
