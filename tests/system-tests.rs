@@ -1,8 +1,8 @@
 use semver::Version;
 use wasmedgeup::system::cpu::{classify, parse_flags};
-use wasmedgeup::system::plugins::plugin_platform_key;
+use wasmedgeup::system::plugins::{linux_plugin_platform_key, plugin_platform_key};
 use wasmedgeup::system::{self, CpuClass, CpuFeature, LibcKind, LibcSpec, OsSpec};
-use wasmedgeup::target::{TargetArch, TargetOS};
+use wasmedgeup::target::{LinuxBuild, TargetArch, TargetOS};
 
 fn probe_version() -> Version {
     Version::parse("0.15.0").expect("0.15.0 is valid semver")
@@ -31,6 +31,7 @@ fn test_platform_key_prefix_is_reasonable() {
     let key = plugin_platform_key(&spec.os, &probe_version()).expect("platform key");
     let ok_prefix = key.starts_with("manylinux2014_")
         || key.starts_with("manylinux_2_28_")
+        || key.starts_with("ubuntu20.04_")
         || key.starts_with("darwin_")
         || key.starts_with("windows_");
     assert!(ok_prefix, "unexpected platform key prefix: {key}");
@@ -138,4 +139,60 @@ fn test_plugin_platform_key_darwin_major() {
     os.version = None;
     let key_fallback = plugin_platform_key(&os, &v).expect("darwin generic key");
     assert_eq!(key_fallback, "darwin_x86_64");
+}
+
+fn glibc_os(os_type: TargetOS, arch: TargetArch) -> OsSpec {
+    OsSpec {
+        os_type,
+        arch,
+        distro: None,
+        version: None,
+        kernel: None,
+        libc: LibcSpec {
+            kind: LibcKind::Glibc,
+            version: Some("2.39".to_string()),
+        },
+    }
+}
+
+#[test]
+fn test_plugin_platform_key_follows_the_preferred_linux_build() {
+    let v = semver::Version::parse("0.18.1").unwrap();
+    let cases = [
+        (TargetOS::Ubuntu, TargetArch::X86_64, "ubuntu20.04_x86_64"),
+        (TargetOS::Ubuntu, TargetArch::Aarch64, "ubuntu20.04_aarch64"),
+        (TargetOS::Linux, TargetArch::X86_64, "manylinux_2_28_x86_64"),
+        (
+            TargetOS::Linux,
+            TargetArch::Aarch64,
+            "manylinux_2_28_aarch64",
+        ),
+    ];
+    for (os_type, arch, expected) in cases {
+        let key = plugin_platform_key(&glibc_os(os_type, arch), &v).expect("linux key");
+        assert_eq!(key, expected, "{os_type:?} {arch:?}");
+    }
+}
+
+#[test]
+fn test_linux_plugin_platform_key_uses_the_runtime_build() {
+    let ubuntu_host = glibc_os(TargetOS::Ubuntu, TargetArch::X86_64);
+    let debian_host = glibc_os(TargetOS::Linux, TargetArch::X86_64);
+    let v017 = semver::Version::parse("0.17.2").unwrap();
+    let v014 = semver::Version::parse("0.14.1").unwrap();
+
+    let key = linux_plugin_platform_key(&ubuntu_host, LinuxBuild::Manylinux, &v017).unwrap();
+    assert_eq!(key, "manylinux_2_28_x86_64");
+    let key = linux_plugin_platform_key(&ubuntu_host, LinuxBuild::Manylinux, &v014).unwrap();
+    assert_eq!(key, "manylinux2014_x86_64");
+    let key = linux_plugin_platform_key(&debian_host, LinuxBuild::Ubuntu, &v014).unwrap();
+    assert_eq!(key, "ubuntu20.04_x86_64");
+}
+
+#[test]
+fn test_linux_plugin_platform_key_rejects_musl() {
+    let mut os = glibc_os(TargetOS::Ubuntu, TargetArch::X86_64);
+    os.libc.kind = LibcKind::Musl;
+    let v = semver::Version::parse("0.18.1").unwrap();
+    assert!(linux_plugin_platform_key(&os, LinuxBuild::Ubuntu, &v).is_err());
 }

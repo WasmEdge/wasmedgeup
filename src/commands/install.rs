@@ -11,14 +11,17 @@ use tokio::fs;
 use crate::{
     api::{Asset, WasmEdgeApiClient},
     cli::{CommandContext, CommandExecutor},
-    commands::resolve_normalized_install_path,
+    commands::{
+        resolve_normalized_install_path,
+        runtime::{installed_linux_build, record_linux_build},
+    },
     constants::{
         VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT, VERSION_STAGING_MARKER,
         VERSION_STAGING_MARKER_CONTENT,
     },
     prelude::*,
     shell_utils,
-    target::{TargetArch, TargetOS},
+    target::{LinuxBuild, TargetArch, TargetOS},
 };
 
 fn default_tmpdir() -> PathBuf {
@@ -44,7 +47,8 @@ pub struct InstallArgs {
 
     /// Set the target OS for the WasmEdge runtime
     ///
-    /// `wasmedgeup` will detect the OS of your host system by default.
+    /// `wasmedgeup` will detect the OS of your host system by default, but keeps
+    /// the Linux build of a version that is already installed.
     #[arg(short, long)]
     pub os: Option<TargetOS>,
 
@@ -91,13 +95,16 @@ impl CommandExecutor for InstallArgs {
             )?;
         tracing::debug!(%version, "Resolved version for installation");
 
-        let os = self.os.get_or_insert_default();
+        let target_dir = resolve_normalized_install_path(self.path.take())?;
+        shell_utils::validate_shell_configuration_path(&target_dir)?;
+        let os = match self.os {
+            Some(os) => os,
+            None => default_target_os(TargetOS::default(), &target_dir, &version)?,
+        };
         let arch = self.arch.get_or_insert_default();
         tracing::debug!(?os, ?arch, "Host OS and architecture detected");
 
-        let asset = Asset::new(&version, os, arch);
-        let target_dir = resolve_normalized_install_path(self.path.take())?;
-        shell_utils::validate_shell_configuration_path(&target_dir)?;
+        let asset = Asset::new(&version, &os, arch);
 
         // Stage this installation in an isolated temporary workspace with a
         // randomized name (see `create_temp_workspace`) for isolation between
@@ -214,6 +221,9 @@ impl CommandExecutor for InstallArgs {
 
         tracing::debug!(source_dir = %source_dir.display(), "Start copying files to version directory");
         crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir).await?;
+        if matches!(os, TargetOS::Linux | TargetOS::Ubuntu) {
+            record_linux_build(&version_root, LinuxBuild::preferred(os, *arch, &version))?;
+        }
         // Keep the exact directory copied above pinned through publication and
         // activation. On Windows the staging handle itself performs the
         // handle-relative rename; Unix keeps the open directory across rename.
@@ -260,6 +270,24 @@ impl CommandExecutor for InstallArgs {
 
         Ok(())
     }
+}
+
+/// The OS to install for without `--os`: the host's, except that a version
+/// already installed here for Linux keeps its build, as the plugins installed
+/// for it may not load into a runtime from the other build.
+fn default_target_os(
+    host: TargetOS,
+    target_dir: &Path,
+    version: &semver::Version,
+) -> Result<TargetOS> {
+    if !matches!(host, TargetOS::Linux | TargetOS::Ubuntu) {
+        return Ok(host);
+    }
+    Ok(match installed_linux_build(target_dir, version)? {
+        Some(LinuxBuild::Manylinux) => TargetOS::Linux,
+        Some(LinuxBuild::Ubuntu) => TargetOS::Ubuntu,
+        None => host,
+    })
 }
 
 fn claim_version_directory(
@@ -618,6 +646,28 @@ mod tests {
             std::fs::read_to_string(version_dir.join("attacker-runtime")).unwrap(),
             "replacement"
         );
+    }
+
+    #[test]
+    fn reinstalling_keeps_the_installed_linux_build() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = semver::Version::new(0, 17, 2);
+        let version_dir = root.path().join("versions").join("0.17.2");
+        std::fs::create_dir_all(version_dir.join("bin")).unwrap();
+        std::fs::write(version_dir.join("bin").join("wasmedge"), "runtime").unwrap();
+        let os = |host, version: &semver::Version| {
+            default_target_os(host, root.path(), version).unwrap()
+        };
+
+        assert_eq!(os(TargetOS::Ubuntu, &installed), TargetOS::Linux);
+        assert_eq!(
+            os(TargetOS::Ubuntu, &semver::Version::new(0, 18, 1)),
+            TargetOS::Ubuntu
+        );
+        assert_eq!(os(TargetOS::Darwin, &installed), TargetOS::Darwin);
+
+        record_linux_build(&open_versions(&version_dir), LinuxBuild::Ubuntu).unwrap();
+        assert_eq!(os(TargetOS::Linux, &installed), TargetOS::Ubuntu);
     }
 
     #[cfg(unix)]

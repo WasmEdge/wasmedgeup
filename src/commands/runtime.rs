@@ -1,5 +1,5 @@
 use std::{
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -8,9 +8,10 @@ use cap_std::fs::{Dir, OpenOptions};
 use semver::Version;
 
 use crate::{
-    constants::{VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT},
+    constants::{LINUX_BUILD_MARKER, VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT},
     fs::{cap_version_has_runtime, open_cap_dir_nofollow, open_dir_nofollow},
     prelude::*,
+    target::LinuxBuild,
 };
 
 pub(crate) fn open_install_root(path: &Path) -> Result<Option<Dir>> {
@@ -181,6 +182,52 @@ pub(crate) fn cap_file_matches(dir: &Dir, name: &str, expected: &str) -> std::io
     Ok(content == expected.as_bytes())
 }
 
+fn linux_build_record(build: LinuxBuild) -> &'static str {
+    match build {
+        LinuxBuild::Manylinux => "manylinux\n",
+        LinuxBuild::Ubuntu => "ubuntu\n",
+    }
+}
+
+/// The Linux build recorded by `install`, if any.
+pub(crate) fn recorded_linux_build(version_root: &Dir) -> std::io::Result<Option<LinuxBuild>> {
+    for build in [LinuxBuild::Manylinux, LinuxBuild::Ubuntu] {
+        if cap_file_matches(version_root, LINUX_BUILD_MARKER, linux_build_record(build))? {
+            return Ok(Some(build));
+        }
+    }
+    Ok(None)
+}
+
+/// The Linux build of `version` as installed by wasmedgeup under `install_path`,
+/// or `None` when it is not installed there. Runtimes installed before the
+/// build was recorded came from the manylinux build.
+pub(crate) fn installed_linux_build(
+    install_path: &Path,
+    version: &Version,
+) -> Result<Option<LinuxBuild>> {
+    let Some(install_root) = open_install_root(install_path)? else {
+        return Ok(None);
+    };
+    let Some(versions_root) = open_versions_root(&install_root, install_path)? else {
+        return Ok(None);
+    };
+    let Some(version_root) = open_usable_managed_version_dir(&versions_root, version)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        recorded_linux_build(&version_root)?.unwrap_or(LinuxBuild::Manylinux),
+    ))
+}
+
+/// Record the Linux build a runtime was installed from, replacing any earlier record.
+pub(crate) fn record_linux_build(version_root: &Dir, build: LinuxBuild) -> std::io::Result<()> {
+    let mut file = cap_tempfile::TempFile::new(version_root)?;
+    file.write_all(linux_build_record(build).as_bytes())?;
+    file.as_file_mut().sync_data()?;
+    file.replace(LINUX_BUILD_MARKER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +275,72 @@ mod tests {
             latest_usable_managed_version(&versions_root).unwrap(),
             Some(Version::parse("0.14.1").unwrap())
         );
+    }
+
+    #[test]
+    fn linux_build_record_is_read_back_and_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let version_root = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        assert_eq!(recorded_linux_build(&version_root).unwrap(), None);
+
+        record_linux_build(&version_root, LinuxBuild::Ubuntu).unwrap();
+        assert_eq!(
+            recorded_linux_build(&version_root).unwrap(),
+            Some(LinuxBuild::Ubuntu)
+        );
+
+        record_linux_build(&version_root, LinuxBuild::Manylinux).unwrap();
+        assert_eq!(
+            recorded_linux_build(&version_root).unwrap(),
+            Some(LinuxBuild::Manylinux)
+        );
+    }
+
+    #[test]
+    fn unrecognized_linux_build_record_is_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(LINUX_BUILD_MARKER), "debian\n").unwrap();
+        let version_root = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        assert_eq!(recorded_linux_build(&version_root).unwrap(), None);
+    }
+
+    #[test]
+    fn installed_linux_build_reads_the_runtime_under_the_install_root() {
+        let root = tempfile::tempdir().unwrap();
+        let version = Version::new(0, 17, 2);
+        assert_eq!(installed_linux_build(root.path(), &version).unwrap(), None);
+
+        let versions = root.path().join("versions");
+        create_runtime(&versions, "0.17.2");
+        assert_eq!(
+            installed_linux_build(root.path(), &version).unwrap(),
+            Some(LinuxBuild::Manylinux)
+        );
+        assert_eq!(
+            installed_linux_build(root.path(), &Version::new(0, 18, 1)).unwrap(),
+            None
+        );
+
+        let version_root =
+            Dir::open_ambient_dir(versions.join("0.17.2"), ambient_authority()).unwrap();
+        record_linux_build(&version_root, LinuxBuild::Ubuntu).unwrap();
+        assert_eq!(
+            installed_linux_build(root.path(), &version).unwrap(),
+            Some(LinuxBuild::Ubuntu)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_linux_build_reports_an_unusable_install_root() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("versions")).unwrap();
+
+        assert!(matches!(
+            installed_linux_build(root.path(), &Version::new(0, 17, 2)),
+            Err(Error::InvalidPath { .. })
+        ));
     }
 
     #[test]
