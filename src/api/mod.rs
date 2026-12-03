@@ -13,7 +13,7 @@ use crate::{
     },
     http::HttpClientConfig,
     prelude::*,
-    target::{TargetArch, TargetOS},
+    target::{LinuxBuild, TargetArch, TargetOS},
 };
 pub mod releases;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
@@ -549,23 +549,17 @@ impl Asset {
         use TargetOS as OS;
 
         match (os, arch) {
-            (OS::Ubuntu, Arch::X86_64) => {
-                format!("WasmEdge-{version}-ubuntu20.04_x86_64.tar.gz")
-            }
-            (OS::Ubuntu, Arch::Aarch64) if is_arm_ubuntu_supported(version) => {
-                format!("WasmEdge-{version}-ubuntu20.04_aarch64.tar.gz")
-            }
-            (OS::Linux | OS::Ubuntu, arch) => {
-                let manylinux_version = if is_manylinux2014_supported(version) {
-                    "manylinux2014"
-                } else {
-                    "manylinux_2_28"
+            (OS::Linux | OS::Ubuntu, _) => {
+                let platform = match LinuxBuild::preferred(*os, *arch, version) {
+                    LinuxBuild::Ubuntu => "ubuntu20.04",
+                    LinuxBuild::Manylinux if is_manylinux2014_supported(version) => "manylinux2014",
+                    LinuxBuild::Manylinux => "manylinux_2_28",
                 };
                 let arch = match arch {
                     Arch::X86_64 => "x86_64",
                     Arch::Aarch64 => "aarch64",
                 };
-                format!("WasmEdge-{version}-{manylinux_version}_{arch}.tar.gz")
+                format!("WasmEdge-{version}-{platform}_{arch}.tar.gz")
             }
             (OS::Darwin, Arch::X86_64) => {
                 format!("WasmEdge-{version}-darwin_x86_64.tar.gz")
@@ -604,11 +598,6 @@ fn is_manylinux2014_supported(version: &Version) -> bool {
     });
 
     req.matches(version)
-}
-
-fn is_arm_ubuntu_supported(version: &Version) -> bool {
-    // ARM-based Ubuntu 20.04 is supported after 0.13.5
-    version >= &Version::new(0, 13, 5)
 }
 
 fn download_progress_bar(size: u64) -> ProgressBar {
@@ -866,18 +855,16 @@ mod tests {
     }
 
     #[test]
-    fn archive_name_ubuntu_aarch64_requires_0_13_5() {
-        let old = Asset::new(&v("0.13.4"), &TargetOS::Ubuntu, &TargetArch::Aarch64);
-        assert_eq!(
-            old.archive_name, "WasmEdge-0.13.4-manylinux2014_aarch64.tar.gz",
-            "pre-0.13.5 aarch64 Ubuntu should fall back to manylinux"
-        );
-
-        let new = Asset::new(&v("0.13.5"), &TargetOS::Ubuntu, &TargetArch::Aarch64);
-        assert_eq!(
-            new.archive_name, "WasmEdge-0.13.5-ubuntu20.04_aarch64.tar.gz",
-            "0.13.5+ aarch64 Ubuntu uses ubuntu20.04 asset"
-        );
+    fn archive_name_ubuntu_aarch64() {
+        let cases = [
+            ("0.13.4", "WasmEdge-0.13.4-manylinux2014_aarch64.tar.gz"),
+            ("0.13.5", "WasmEdge-0.13.5-ubuntu20.04_aarch64.tar.gz"),
+            ("0.17.2", "WasmEdge-0.17.2-ubuntu20.04_aarch64.tar.gz"),
+        ];
+        for (version, expected) in cases {
+            let a = Asset::new(&v(version), &TargetOS::Ubuntu, &TargetArch::Aarch64);
+            assert_eq!(a.archive_name, expected);
+        }
     }
 
     #[test]
@@ -928,13 +915,6 @@ mod tests {
         assert!(is_manylinux2014_supported(&v("0.14.99")));
         assert!(!is_manylinux2014_supported(&v("0.15.0")));
         assert!(!is_manylinux2014_supported(&v("1.0.0")));
-    }
-
-    #[test]
-    fn arm_ubuntu_supported_boundary() {
-        assert!(!is_arm_ubuntu_supported(&v("0.13.4")));
-        assert!(is_arm_ubuntu_supported(&v("0.13.5")));
-        assert!(is_arm_ubuntu_supported(&v("0.15.0")));
     }
 
     #[test]
