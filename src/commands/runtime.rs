@@ -190,7 +190,7 @@ fn linux_build_record(build: LinuxBuild) -> &'static str {
 }
 
 /// The Linux build recorded by `install`, if any.
-pub(crate) fn recorded_linux_build(version_root: &Dir) -> std::io::Result<Option<LinuxBuild>> {
+fn recorded_linux_build(version_root: &Dir) -> std::io::Result<Option<LinuxBuild>> {
     for build in [LinuxBuild::Manylinux, LinuxBuild::Ubuntu] {
         if cap_file_matches(version_root, LINUX_BUILD_MARKER, linux_build_record(build))? {
             return Ok(Some(build));
@@ -199,25 +199,37 @@ pub(crate) fn recorded_linux_build(version_root: &Dir) -> std::io::Result<Option
     Ok(None)
 }
 
-/// The Linux build of `version` as installed by wasmedgeup under `install_path`,
-/// or `None` when it is not installed there. Runtimes installed before the
-/// build was recorded came from the manylinux build.
-pub(crate) fn installed_linux_build(
+/// The Linux build the runtime in `version_root` was installed from. Runtimes
+/// installed before the build was recorded came from the manylinux build.
+pub(crate) fn runtime_linux_build(version_root: &Dir) -> std::io::Result<LinuxBuild> {
+    Ok(recorded_linux_build(version_root)?.unwrap_or(LinuxBuild::Manylinux))
+}
+
+/// The directory of `version` as installed by wasmedgeup under `install_path`,
+/// or `None` when it is not installed there.
+pub(crate) fn installed_version_root(
     install_path: &Path,
     version: &Version,
-) -> Result<Option<LinuxBuild>> {
+) -> Result<Option<Dir>> {
     let Some(install_root) = open_install_root(install_path)? else {
         return Ok(None);
     };
     let Some(versions_root) = open_versions_root(&install_root, install_path)? else {
         return Ok(None);
     };
-    let Some(version_root) = open_usable_managed_version_dir(&versions_root, version)? else {
+    open_usable_managed_version_dir(&versions_root, version)
+}
+
+/// The Linux build of `version` as installed by wasmedgeup under `install_path`,
+/// or `None` when it is not installed there.
+pub(crate) fn installed_linux_build(
+    install_path: &Path,
+    version: &Version,
+) -> Result<Option<LinuxBuild>> {
+    let Some(version_root) = installed_version_root(install_path, version)? else {
         return Ok(None);
     };
-    Ok(Some(
-        recorded_linux_build(&version_root)?.unwrap_or(LinuxBuild::Manylinux),
-    ))
+    Ok(Some(runtime_linux_build(&version_root)?))
 }
 
 /// Record the Linux build a runtime was installed from, replacing any earlier record.
