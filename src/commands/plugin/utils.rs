@@ -1,3 +1,4 @@
+use cap_std::fs::Dir;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -54,6 +55,27 @@ pub fn extract_plugin_name(path: &Path) -> Option<String> {
         .map(|core| core.to_string())
 }
 
+/// The plugin files installed for the runtime in `version_root`, sorted. A
+/// missing `plugin` directory, or one that cannot be opened without following
+/// symlinks, holds none.
+pub(crate) fn installed_plugin_files(version_root: &Dir) -> Vec<String> {
+    let Ok(plugin_root) = crate::fs::open_cap_dir_nofollow(version_root, Path::new("plugin"))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = plugin_root.entries() else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_plugin_file(name))
+        .collect();
+    files.sort();
+    files
+}
+
 /// Recursively scans a directory for plugin shared objects.
 ///
 /// Patterns per platform:
@@ -89,6 +111,35 @@ pub fn find_plugin_shared_objects(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cap_std::ambient_authority;
+
+    #[test]
+    fn installed_plugin_files_lists_the_plugin_files_of_a_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let version_root = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        assert!(installed_plugin_files(&version_root).is_empty());
+
+        let plugin = root.path().join("plugin");
+        std::fs::create_dir(&plugin).unwrap();
+        std::fs::write(plugin.join(plugin_filename("WasmEdgeProcess")), "").unwrap();
+        std::fs::write(plugin.join(plugin_filename("WasiNN")), "").unwrap();
+        std::fs::write(plugin.join("README"), "").unwrap();
+        std::fs::create_dir(plugin.join(plugin_filename("Directory"))).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            plugin.join(plugin_filename("WasiNN")),
+            plugin.join(plugin_filename("Link")),
+        )
+        .unwrap();
+
+        assert_eq!(
+            installed_plugin_files(&version_root),
+            [
+                plugin_filename("WasiNN"),
+                plugin_filename("WasmEdgeProcess")
+            ]
+        );
+    }
 
     #[test]
     fn test_plugin_filename_generation() {
