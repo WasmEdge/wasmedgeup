@@ -637,12 +637,6 @@ pub fn latest_installed_version(versions_dir: &Path) -> Result<Option<Version>> 
     Ok(versions.into_iter().next())
 }
 
-pub fn runtime_ge_015(runtime: &str) -> bool {
-    semver::Version::parse(runtime)
-        .map(|v| v >= semver::Version::new(0, 15, 0))
-        .unwrap_or(true)
-}
-
 /// Whether a download failed because the asset is not, or no longer, published.
 pub(crate) fn is_missing_asset(error: &Error) -> bool {
     matches!(error, Error::Request { source, .. } if source.status().is_some_and(is_missing_status))
@@ -956,20 +950,6 @@ mod tests {
 
         let picked = latest_installed_version(tmp.path()).unwrap();
         assert_eq!(picked, Some(v("0.15.0")));
-    }
-
-    #[test]
-    fn runtime_ge_015_boundaries() {
-        assert!(!runtime_ge_015("0.14.99"));
-        assert!(runtime_ge_015("0.15.0"));
-        // semver ordering: prereleases sort before the stable release.
-        assert!(
-            !runtime_ge_015("0.15.0-rc.1"),
-            "0.15.0-rc.1 < 0.15.0 per semver rules",
-        );
-        assert!(runtime_ge_015("1.0.0"));
-        // Unparseable input fails open (defensive).
-        assert!(runtime_ge_015("not-a-version"));
     }
 
     #[test]
