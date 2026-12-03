@@ -11,9 +11,9 @@ use crate::target::{LinuxBuild, TargetArch, TargetOS};
 use crate::{
     cli::{CommandContext, CommandExecutor},
     commands::{
-        resolve_normalized_install_path,
+        path_argument, resolve_normalized_install_path,
         runtime::{
-            open_install_root, open_versions_root, recorded_linux_build,
+            open_install_root, open_versions_root, runtime_linux_build,
             select_usable_managed_runtime,
         },
     },
@@ -287,14 +287,11 @@ pub(super) fn select_runtime_version(
 }
 
 /// The Linux build to download plugins from, which must match the runtime's.
-/// Runtimes installed before the build was recorded came from the manylinux build.
 fn plugin_build(version_root: &Dir, os: &OsSpec) -> Result<Option<LinuxBuild>> {
     if !matches!(os.os_type, TargetOS::Linux | TargetOS::Ubuntu) {
         return Ok(None);
     }
-    Ok(Some(
-        recorded_linux_build(version_root)?.unwrap_or(LinuxBuild::Manylinux),
-    ))
+    Ok(Some(runtime_linux_build(version_root)?))
 }
 
 /// Whether the Ubuntu build publishes `plugin` at `version` for the Linux `os`.
@@ -327,14 +324,7 @@ fn switch_build_hint(
     {
         return String::new();
     }
-    let path = install_path
-        .map(|path| {
-            format!(
-                " --path '{}'",
-                path.display().to_string().replace('\'', r"'\''")
-            )
-        })
-        .unwrap_or_default();
+    let path = path_argument(install_path);
     format!(
         "\nWasmEdge {runtime} was installed from the manylinux build; some plugins are only \
          published for the Ubuntu build. To switch, run `wasmedgeup remove {runtime}{path}` and \

@@ -104,6 +104,15 @@ impl LinuxBuild {
     }
 }
 
+impl std::fmt::Display for LinuxBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Manylinux => "manylinux",
+            Self::Ubuntu => "Ubuntu",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
