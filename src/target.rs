@@ -16,11 +16,9 @@ impl Default for TargetOS {
     fn default() -> Self {
         cfg_if::cfg_if! {
             if #[cfg(target_os = "linux")] {
-                match get_ubuntu_version() {
-                    Some((20, minor)) if minor >= 4 => Self::Ubuntu,
-                    Some((major, _)) if major > 20 => Self::Ubuntu,
-                    _ => Self::Linux
-                }
+                Self::from_os_release(
+                    &std::fs::read_to_string("/etc/os-release").unwrap_or_default(),
+                )
             } else if #[cfg(target_os = "macos")] {
                 Self::Darwin
             } else if #[cfg(target_os = "windows")] {
@@ -32,39 +30,33 @@ impl Default for TargetOS {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn get_ubuntu_version() -> Option<(u32, u32)> {
-    use std::fs;
-
-    macro_rules! unwrap_or_continue {
-        ($expr:expr, $variant:ident) => {
-            match $expr {
-                $variant(v) => v,
-                _ => continue,
+impl TargetOS {
+    /// `Ubuntu` for Ubuntu 20.04 or later as named by an os-release file, and
+    /// `Linux` for every other distribution, Ubuntu derivatives included.
+    #[cfg(any(target_os = "linux", test))]
+    fn from_os_release(os_release: &str) -> Self {
+        let mut id = None;
+        let mut version_id = None;
+        for line in os_release.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim().trim_matches('"');
+                match key.trim() {
+                    "ID" => id = Some(value),
+                    "VERSION_ID" => version_id = Some(value),
+                    _ => {}
+                }
             }
-        };
-    }
-
-    let Ok(lsb_release) = fs::read_to_string("/etc/lsb-release") else {
-        return None;
-    };
-
-    for line in lsb_release.lines() {
-        let (key, value) = unwrap_or_continue!(line.split_once('='), Some);
-
-        if key.eq_ignore_ascii_case("RELEASE") {
-            let (major, minor) = unwrap_or_continue!(value.split_once('.'), Some);
-            let major = unwrap_or_continue!(major.parse(), Ok);
-            let minor = unwrap_or_continue!(minor.parse(), Ok);
-            return Some((major, minor));
         }
-
-        if key.eq_ignore_ascii_case("DESCRIPTION") && value.contains("Ubuntu 20.04") {
-            return Some((20, 4));
+        let version = version_id
+            .and_then(|version| version.split_once('.'))
+            .and_then(|(major, minor)| {
+                Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+            });
+        match (id, version) {
+            (Some("ubuntu"), Some(version)) if version >= (20, 4) => Self::Ubuntu,
+            _ => Self::Linux,
         }
     }
-
-    None
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize, Default)]
@@ -156,5 +148,31 @@ mod tests {
         assert_eq!(ubuntu("0.11.0"), LinuxBuild::Manylinux);
         assert_eq!(ubuntu("0.11.1-rc.1"), LinuxBuild::Manylinux);
         assert_eq!(ubuntu("0.11.1"), LinuxBuild::Ubuntu);
+    }
+
+    #[test]
+    fn only_ubuntu_20_04_or_later_is_detected_as_ubuntu() {
+        let cases = [
+            (
+                "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n",
+                TargetOS::Ubuntu,
+            ),
+            ("ID=ubuntu\nVERSION_ID=20.04\n", TargetOS::Ubuntu),
+            ("ID=ubuntu\nVERSION_ID=\"18.04\"\n", TargetOS::Linux),
+            (
+                "NAME=\"Linux Mint\"\nVERSION_ID=\"21.3\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
+                TargetOS::Linux,
+            ),
+            ("ID=debian\nVERSION_ID=\"12\"\n", TargetOS::Linux),
+            ("ID=ubuntu\n", TargetOS::Linux),
+            ("", TargetOS::Linux),
+        ];
+        for (os_release, expected) in cases {
+            assert_eq!(
+                TargetOS::from_os_release(os_release),
+                expected,
+                "{os_release:?}"
+            );
+        }
     }
 }
