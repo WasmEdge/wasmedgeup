@@ -4,10 +4,10 @@ use cap_std::fs::Dir;
 use clap::{value_parser, Args};
 use walkdir::WalkDir;
 
-use crate::api::{plugin_archive_name, plugin_asset_url, WasmEdgeApiClient};
+use crate::api::{is_missing_asset, plugin_archive_name, plugin_asset_url, WasmEdgeApiClient};
 use crate::system::plugins::{linux_plugin_platform_key, plugin_platform_key};
 use crate::system::OsSpec;
-use crate::target::{LinuxBuild, TargetOS};
+use crate::target::{LinuxBuild, TargetArch, TargetOS};
 use crate::{
     cli::{CommandContext, CommandExecutor},
     commands::{
@@ -177,9 +177,32 @@ impl CommandExecutor for PluginInstallArgs {
                 workspace_dir.join("plugin.tar.gz")
             };
 
-            ctx.client
+            if let Err(error) = ctx
+                .client
                 .download_to_path(url, &archive_path, ctx.no_progress, "plugin download")
-                .await?;
+                .await
+            {
+                if !is_missing_asset(&error) {
+                    return Err(error);
+                }
+                let mut hint = switch_build_hint(
+                    &runtime_version,
+                    build,
+                    &specs.os,
+                    self.path.as_ref().map(|_| target_dir.as_path()),
+                );
+                if !hint.is_empty()
+                    && !ubuntu_build_publishes(&ctx.client, name, &pver_semver, &specs.os).await?
+                {
+                    hint.clear();
+                }
+                return Err(Error::PluginNotPublished {
+                    plugin: name.to_string(),
+                    version: pver,
+                    platform: os_key,
+                    hint,
+                });
+            }
 
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
@@ -272,6 +295,51 @@ fn plugin_build(version_root: &Dir, os: &OsSpec) -> Result<Option<LinuxBuild>> {
     Ok(Some(
         recorded_linux_build(version_root)?.unwrap_or(LinuxBuild::Manylinux),
     ))
+}
+
+/// Whether the Ubuntu build publishes `plugin` at `version` for the Linux `os`.
+async fn ubuntu_build_publishes(
+    client: &WasmEdgeApiClient,
+    plugin: &str,
+    version: &semver::Version,
+    os: &OsSpec,
+) -> Result<bool> {
+    let platform = linux_plugin_platform_key(os, LinuxBuild::Ubuntu, version)?;
+    let url = plugin_asset_url(plugin, &version.to_string(), &platform, false)?;
+    Ok(client.head_ok(url).await)
+}
+
+/// How to get plugins only published for the Ubuntu build when the runtime is
+/// from the manylinux build, or empty when that does not apply. Only on x86_64
+/// does the Ubuntu build publish more plugins than manylinux. `install_path`
+/// is the install root the user chose with `--path`.
+fn switch_build_hint(
+    runtime: &semver::Version,
+    build: Option<LinuxBuild>,
+    os: &OsSpec,
+    install_path: Option<&Path>,
+) -> String {
+    if build != Some(LinuxBuild::Manylinux)
+        || !matches!(
+            (os.os_type, os.arch),
+            (TargetOS::Ubuntu, TargetArch::X86_64)
+        )
+    {
+        return String::new();
+    }
+    let path = install_path
+        .map(|path| {
+            format!(
+                " --path '{}'",
+                path.display().to_string().replace('\'', r"'\''")
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "\nWasmEdge {runtime} was installed from the manylinux build; some plugins are only \
+         published for the Ubuntu build. To switch, run `wasmedgeup remove {runtime}{path}` and \
+         `wasmedgeup install {runtime}{path}`, then install your plugins again."
+    )
 }
 
 /// Copy each discovered plugin shared object in `paths` into `dest_plugin`,
@@ -411,6 +479,51 @@ mod tests {
         assert_eq!(
             plugin_build(&version_root, &os_spec(TargetOS::Darwin)).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn only_manylinux_runtimes_on_ubuntu_x86_64_suggest_switching_builds() {
+        let runtime = semver::Version::parse("0.17.2").unwrap();
+        let ubuntu = os_spec(TargetOS::Ubuntu);
+        let hint = switch_build_hint(&runtime, Some(LinuxBuild::Manylinux), &ubuntu, None);
+        assert!(hint.contains("`wasmedgeup remove 0.17.2`"), "{hint}");
+        assert!(hint.contains("`wasmedgeup install 0.17.2`"), "{hint}");
+
+        let mut ubuntu_aarch64 = os_spec(TargetOS::Ubuntu);
+        ubuntu_aarch64.arch = crate::target::TargetArch::Aarch64;
+        let no_hint = [
+            (Some(LinuxBuild::Ubuntu), ubuntu),
+            (Some(LinuxBuild::Manylinux), os_spec(TargetOS::Linux)),
+            (Some(LinuxBuild::Manylinux), ubuntu_aarch64),
+            (None, os_spec(TargetOS::Darwin)),
+        ];
+        for (build, os) in no_hint {
+            assert_eq!(
+                switch_build_hint(&runtime, build, &os, None),
+                "",
+                "{build:?} {os:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn switch_build_hint_keeps_the_custom_install_path() {
+        let runtime = semver::Version::parse("0.17.2").unwrap();
+        let hint = switch_build_hint(
+            &runtime,
+            Some(LinuxBuild::Manylinux),
+            &os_spec(TargetOS::Ubuntu),
+            Some(Path::new("/opt/it's wasmedge")),
+        );
+        let path = r"--path '/opt/it'\''s wasmedge'";
+        assert!(
+            hint.contains(&format!("`wasmedgeup remove 0.17.2 {path}`")),
+            "{hint}"
+        );
+        assert!(
+            hint.contains(&format!("`wasmedgeup install 0.17.2 {path}`")),
+            "{hint}"
         );
     }
 }
