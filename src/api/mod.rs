@@ -643,6 +643,11 @@ pub fn runtime_ge_015(runtime: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// Whether a download failed because the asset is not, or no longer, published.
+pub(crate) fn is_missing_asset(error: &Error) -> bool {
+    matches!(error, Error::Request { source, .. } if source.status().is_some_and(is_missing_status))
+}
+
 /// Return `true` for 404 and 410: the asset is not, or no longer, published.
 fn is_missing_status(status: reqwest::StatusCode) -> bool {
     matches!(
@@ -1180,6 +1185,30 @@ mod tests {
                 .iter()
                 .map(|(_, path)| path.clone())
                 .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_asset_downloads_are_recognized() {
+        let server = StubServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let client = WasmEdgeApiClient::default();
+        for (action, missing) in [
+            ("404", true),
+            ("410", true),
+            ("500", false),
+            ("drop", false),
+        ] {
+            let error = client
+                .download_to_path(
+                    server.url(&format!("/200/{action}/plugin.tar.gz")),
+                    &dir.path().join("plugin.tar.gz"),
+                    true,
+                    "plugin download",
+                )
+                .await
+                .expect_err("download fails");
+            assert_eq!(is_missing_asset(&error), missing, "GET {action}");
         }
     }
 

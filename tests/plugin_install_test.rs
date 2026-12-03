@@ -6,6 +6,7 @@ use wasmedgeup::{
     cli::{CommandContext, CommandExecutor},
     commands::install::InstallArgs,
     commands::plugin::{install::PluginInstallArgs, version::PluginVersion},
+    error::Error,
     system,
 };
 
@@ -69,7 +70,7 @@ async fn execute_plugin_install(
 }
 
 use wasmedgeup::system::plugins::plugin_platform_key;
-use wasmedgeup::target::TargetOS;
+use wasmedgeup::target::{TargetArch, TargetOS};
 
 /// Shared smoke-test orchestration for `wasmedgeup plugin install` against
 /// the live release. Toggles the `--no-verify` flag so we exercise both the
@@ -220,4 +221,55 @@ async fn test_plugin_install_rejects_unowned_semver_directory_before_download() 
         "preserve me"
     );
     assert!(!foreign_version.join("plugin").exists());
+}
+
+/// The hint `plugin install` gives when `plugin` is not published for a 0.18.1
+/// runtime installed without a recorded Linux build, so from manylinux.
+async fn unpublished_plugin_hint(plugin: &str) -> String {
+    let tmpdir = tempdir().unwrap();
+    let install_dir = tmpdir.path().join("install_target");
+    let bin = install_dir.join("versions").join("0.18.1").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("wasmedge"), "runtime").unwrap();
+
+    let args = PluginInstallArgs {
+        plugins: vec![PluginVersion::Name(plugin.to_string())],
+        tmpdir: Some(tmpdir.path().to_path_buf()),
+        runtime: Some("0.18.1".to_string()),
+        path: Some(install_dir),
+        no_verify: false,
+    };
+    let ctx = CommandContext {
+        client: WasmEdgeApiClient::default(),
+        no_progress: true,
+    };
+
+    match args.execute(ctx).await {
+        Err(Error::PluginNotPublished { hint, .. }) => hint,
+        other => panic!("{plugin} is not published for this host: {other:?}"),
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_plugin_install_reports_unpublished_plugin() {
+    assert_eq!(
+        unpublished_plugin_hint("wasmedgeup_no_such_plugin").await,
+        ""
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_plugin_install_suggests_the_ubuntu_build_publishing_the_plugin() {
+    let hint = unpublished_plugin_hint("wasi_nn-openvino").await;
+    let os = system::detect().os;
+    if matches!(
+        (os.os_type, os.arch),
+        (TargetOS::Ubuntu, TargetArch::X86_64)
+    ) {
+        assert!(hint.contains("`wasmedgeup install 0.18.1 --path"), "{hint}");
+    } else {
+        assert_eq!(hint, "");
+    }
 }
