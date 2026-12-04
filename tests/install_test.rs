@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use semver::Version as SemVersion;
 use serial_test::serial;
 use tempfile::{tempdir, TempDir};
+use wasmedgeup::constants::LINUX_BUILD_MARKER;
 use wasmedgeup::system;
 use wasmedgeup::{
     api::{releases, Asset, ReleasesFilter, WasmEdgeApiClient},
@@ -73,6 +74,20 @@ async fn execute_install_test(
         "WasmEdge binary not found at: {}",
         wasmedge_binary.display()
     );
+
+    let version_dirs: Vec<_> = std::fs::read_dir(install_dir.join("versions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!version_dirs.is_empty());
+    for dir in version_dirs {
+        assert_eq!(
+            dir.join(LINUX_BUILD_MARKER).is_file(),
+            cfg!(target_os = "linux"),
+            "Linux build marker in {}",
+            dir.display()
+        );
+    }
 }
 
 #[tokio::test]

@@ -39,3 +39,6 @@ pub const VERSION_STAGING_MARKER: &str = ".wasmedgeup-version-staging";
 
 /// Exact staging marker contents, versioned for safe cleanup after interrupted installs.
 pub const VERSION_STAGING_MARKER_CONTENT: &str = "wasmedgeup-version-staging-v1\n";
+
+/// File in a Linux version directory naming the release build it was installed from.
+pub const LINUX_BUILD_MARKER: &str = ".wasmedgeup-linux-build";

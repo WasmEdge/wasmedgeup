@@ -13,7 +13,7 @@ use crate::{
     },
     http::HttpClientConfig,
     prelude::*,
-    target::{TargetArch, TargetOS},
+    target::{LinuxBuild, TargetArch, TargetOS},
 };
 pub mod releases;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
@@ -549,23 +549,17 @@ impl Asset {
         use TargetOS as OS;
 
         match (os, arch) {
-            (OS::Ubuntu, Arch::X86_64) => {
-                format!("WasmEdge-{version}-ubuntu20.04_x86_64.tar.gz")
-            }
-            (OS::Ubuntu, Arch::Aarch64) if is_arm_ubuntu_supported(version) => {
-                format!("WasmEdge-{version}-ubuntu20.04_aarch64.tar.gz")
-            }
-            (OS::Linux | OS::Ubuntu, arch) => {
-                let manylinux_version = if is_manylinux2014_supported(version) {
-                    "manylinux2014"
-                } else {
-                    "manylinux_2_28"
+            (OS::Linux | OS::Ubuntu, _) => {
+                let platform = match LinuxBuild::preferred(*os, *arch, version) {
+                    LinuxBuild::Ubuntu => "ubuntu20.04",
+                    LinuxBuild::Manylinux if is_manylinux2014_supported(version) => "manylinux2014",
+                    LinuxBuild::Manylinux => "manylinux_2_28",
                 };
                 let arch = match arch {
                     Arch::X86_64 => "x86_64",
                     Arch::Aarch64 => "aarch64",
                 };
-                format!("WasmEdge-{version}-{manylinux_version}_{arch}.tar.gz")
+                format!("WasmEdge-{version}-{platform}_{arch}.tar.gz")
             }
             (OS::Darwin, Arch::X86_64) => {
                 format!("WasmEdge-{version}-darwin_x86_64.tar.gz")
@@ -606,11 +600,6 @@ fn is_manylinux2014_supported(version: &Version) -> bool {
     req.matches(version)
 }
 
-fn is_arm_ubuntu_supported(version: &Version) -> bool {
-    // ARM-based Ubuntu 20.04 is supported after 0.13.5
-    version >= &Version::new(0, 13, 5)
-}
-
 fn download_progress_bar(size: u64) -> ProgressBar {
     let pb = ProgressBar::new(size);
     pb.set_style(
@@ -648,10 +637,9 @@ pub fn latest_installed_version(versions_dir: &Path) -> Result<Option<Version>> 
     Ok(versions.into_iter().next())
 }
 
-pub fn runtime_ge_015(runtime: &str) -> bool {
-    semver::Version::parse(runtime)
-        .map(|v| v >= semver::Version::new(0, 15, 0))
-        .unwrap_or(true)
+/// Whether a download failed because the asset is not, or no longer, published.
+pub(crate) fn is_missing_asset(error: &Error) -> bool {
+    matches!(error, Error::Request { source, .. } if source.status().is_some_and(is_missing_status))
 }
 
 /// Return `true` for 404 and 410: the asset is not, or no longer, published.
@@ -866,18 +854,16 @@ mod tests {
     }
 
     #[test]
-    fn archive_name_ubuntu_aarch64_requires_0_13_5() {
-        let old = Asset::new(&v("0.13.4"), &TargetOS::Ubuntu, &TargetArch::Aarch64);
-        assert_eq!(
-            old.archive_name, "WasmEdge-0.13.4-manylinux2014_aarch64.tar.gz",
-            "pre-0.13.5 aarch64 Ubuntu should fall back to manylinux"
-        );
-
-        let new = Asset::new(&v("0.13.5"), &TargetOS::Ubuntu, &TargetArch::Aarch64);
-        assert_eq!(
-            new.archive_name, "WasmEdge-0.13.5-ubuntu20.04_aarch64.tar.gz",
-            "0.13.5+ aarch64 Ubuntu uses ubuntu20.04 asset"
-        );
+    fn archive_name_ubuntu_aarch64() {
+        let cases = [
+            ("0.13.4", "WasmEdge-0.13.4-manylinux2014_aarch64.tar.gz"),
+            ("0.13.5", "WasmEdge-0.13.5-ubuntu20.04_aarch64.tar.gz"),
+            ("0.17.2", "WasmEdge-0.17.2-ubuntu20.04_aarch64.tar.gz"),
+        ];
+        for (version, expected) in cases {
+            let a = Asset::new(&v(version), &TargetOS::Ubuntu, &TargetArch::Aarch64);
+            assert_eq!(a.archive_name, expected);
+        }
     }
 
     #[test]
@@ -931,13 +917,6 @@ mod tests {
     }
 
     #[test]
-    fn arm_ubuntu_supported_boundary() {
-        assert!(!is_arm_ubuntu_supported(&v("0.13.4")));
-        assert!(is_arm_ubuntu_supported(&v("0.13.5")));
-        assert!(is_arm_ubuntu_supported(&v("0.15.0")));
-    }
-
-    #[test]
     fn asset_url_is_valid() {
         let a = Asset::new(&v("0.15.0"), &TargetOS::Linux, &TargetArch::X86_64);
         let url = a.url().expect("url builds");
@@ -971,20 +950,6 @@ mod tests {
 
         let picked = latest_installed_version(tmp.path()).unwrap();
         assert_eq!(picked, Some(v("0.15.0")));
-    }
-
-    #[test]
-    fn runtime_ge_015_boundaries() {
-        assert!(!runtime_ge_015("0.14.99"));
-        assert!(runtime_ge_015("0.15.0"));
-        // semver ordering: prereleases sort before the stable release.
-        assert!(
-            !runtime_ge_015("0.15.0-rc.1"),
-            "0.15.0-rc.1 < 0.15.0 per semver rules",
-        );
-        assert!(runtime_ge_015("1.0.0"));
-        // Unparseable input fails open (defensive).
-        assert!(runtime_ge_015("not-a-version"));
     }
 
     #[test]
@@ -1200,6 +1165,30 @@ mod tests {
                 .iter()
                 .map(|(_, path)| path.clone())
                 .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_asset_downloads_are_recognized() {
+        let server = StubServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let client = WasmEdgeApiClient::default();
+        for (action, missing) in [
+            ("404", true),
+            ("410", true),
+            ("500", false),
+            ("drop", false),
+        ] {
+            let error = client
+                .download_to_path(
+                    server.url(&format!("/200/{action}/plugin.tar.gz")),
+                    &dir.path().join("plugin.tar.gz"),
+                    true,
+                    "plugin download",
+                )
+                .await
+                .expect_err("download fails");
+            assert_eq!(is_missing_asset(&error), missing, "GET {action}");
         }
     }
 

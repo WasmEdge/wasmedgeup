@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::system::spec::{LibcKind, OsSpec};
-use crate::target::{TargetArch, TargetOS};
+use crate::target::{LinuxBuild, TargetArch, TargetOS};
 use semver::Version;
 
 /// Convert architecture to string representation.
@@ -24,11 +24,8 @@ fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
 /// Rules:
 /// - macOS: darwin_<darwin-major>-<arch> when available (fallback: darwin_<arch>)
 /// - Windows: windows_x86_64 on x86_64
-/// - Linux (glibc):
-///   - <= 0.14.x: manylinux2014_<arch>
-///   - >= 0.15.x: manylinux_2_28_<arch>
+/// - Linux (glibc): the key of the build `install` prefers, see [`linux_plugin_platform_key`]
 pub fn plugin_platform_key(os: &OsSpec, runtime_version: &Version) -> Result<String> {
-    let arch_str = arch_to_string(&os.arch);
     match os.os_type {
         TargetOS::Darwin => {
             let darwin_arch = arch_to_darwin_string(&os.arch);
@@ -49,23 +46,40 @@ pub fn plugin_platform_key(os: &OsSpec, runtime_version: &Version) -> Result<Str
                 arch: format!("{:?}", os.arch),
             }),
         },
-        TargetOS::Linux | TargetOS::Ubuntu => {
-            if matches!(os.libc.kind, LibcKind::Glibc) {
-                let rc_boundary =
-                    Version::parse("0.15.0-rc.0").map_err(|source| Error::SemVer { source })?;
-                let use_ml2014 = runtime_version < &rc_boundary;
-                let key = if use_ml2014 {
-                    format!("manylinux2014_{arch_str}")
-                } else {
-                    format!("manylinux_2_28_{arch_str}")
-                };
-                Ok(key)
+        TargetOS::Linux | TargetOS::Ubuntu => linux_plugin_platform_key(
+            os,
+            LinuxBuild::preferred(os.os_type, os.arch, runtime_version),
+            runtime_version,
+        ),
+    }
+}
+
+/// Plugin platform key for a runtime installed from the Linux `build` (glibc only):
+/// - Ubuntu: ubuntu20.04_<arch>
+/// - manylinux, <= 0.14.x: manylinux2014_<arch>
+/// - manylinux, >= 0.15.x: manylinux_2_28_<arch>
+pub fn linux_plugin_platform_key(
+    os: &OsSpec,
+    build: LinuxBuild,
+    runtime_version: &Version,
+) -> Result<String> {
+    if !matches!(os.libc.kind, LibcKind::Glibc) {
+        return Err(Error::UnsupportedPlatform {
+            os: format!("{:?}", os.os_type),
+            arch: format!("{:?}", os.arch),
+        });
+    }
+    let platform = match build {
+        LinuxBuild::Ubuntu => "ubuntu20.04",
+        LinuxBuild::Manylinux => {
+            let rc_boundary =
+                Version::parse("0.15.0-rc.0").map_err(|source| Error::SemVer { source })?;
+            if runtime_version < &rc_boundary {
+                "manylinux2014"
             } else {
-                Err(Error::UnsupportedPlatform {
-                    os: format!("{:?}", os.os_type),
-                    arch: format!("{:?}", os.arch),
-                })
+                "manylinux_2_28"
             }
         }
-    }
+    };
+    Ok(format!("{platform}_{}", arch_to_string(&os.arch)))
 }
