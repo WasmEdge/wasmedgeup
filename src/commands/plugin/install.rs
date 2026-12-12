@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use cap_std::fs::Dir;
 use clap::{value_parser, Args};
@@ -122,7 +125,7 @@ impl CommandExecutor for PluginInstallArgs {
         let names = matching_plugins(&self.plugins, &runtime_version)?;
         let (os, _, _) = system::os::detect_os();
         #[cfg(target_os = "linux")]
-        let _lock = crate::commands::runtime::lock_version(&version_root)?;
+        let lock = crate::commands::runtime::lock_directory(&version_root)?;
         let os_key = super::installed_platform(&version_root, &runtime_version, &os)?;
         let pver = runtime_version.to_string();
         let checksums = if self.no_verify {
@@ -152,7 +155,10 @@ impl CommandExecutor for PluginInstallArgs {
         // redirect staging. It is removed when `plugins_root` is dropped at the
         // end of this method or on any early return.
         let staging_parent = self.staging_parent();
-        let plugins_root = wfs::create_temp_workspace(&staging_parent, "wasmedgeup-plugins")?;
+        let plugins_root = Arc::new(wfs::create_temp_workspace(
+            &staging_parent,
+            "wasmedgeup-plugins",
+        )?);
         for name in names {
             tracing::debug!(%name, %pver, platform_key = %os_key, "Resolved plugin asset platform key");
 
@@ -212,8 +218,26 @@ impl CommandExecutor for PluginInstallArgs {
 
             wfs::extract_archive(file, workspace_dir).await?;
 
-            let paths = find_plugin_shared_objects(workspace_dir);
-            let copied = copy_plugin_shared_objects(&paths, &dest_plugin_root, &dest_plugin).await;
+            // A blocking copy outlives a cancelled caller. Keep its source,
+            // pinned destination and version lock alive until the last write.
+            let parent = Arc::clone(&plugins_root);
+            let destination = dest_plugin_root.try_clone()?;
+            let display = dest_plugin.clone();
+            #[cfg(target_os = "linux")]
+            let worker_lock = lock.try_clone()?;
+            let (copied, workspace) = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "linux")]
+                let _guard = worker_lock;
+                let _parent = parent;
+                let paths = find_plugin_shared_objects(workspace.path());
+                (
+                    copy_plugin_shared_objects(&paths, &destination, &display),
+                    workspace,
+                )
+            })
+            .await
+            .map_err(crate::error::join_err_to_io_error)?;
+            let workspace_dir = workspace.path();
 
             if copied == 0 {
                 // Nothing landed in `dest_plugin` — either the archive held no
@@ -337,7 +361,7 @@ fn switch_build_hint(
 /// and counted as failures (not aborts) so one unreadable file does not lose
 /// the rest; the caller treats a zero return as "nothing was installed" rather
 /// than reporting a false success.
-async fn copy_plugin_shared_objects(
+fn copy_plugin_shared_objects(
     paths: &[PathBuf],
     dest_plugin_root: &Dir,
     dest_plugin: &Path,
@@ -346,7 +370,7 @@ async fn copy_plugin_shared_objects(
     for src in paths {
         let file_name = src.file_name().unwrap_or_default();
         let dest = dest_plugin.join(file_name);
-        match wfs::copy_file_to_cap_dir(src, dest_plugin_root, file_name, &dest).await {
+        match wfs::copy_file_to_cap_dir(src, dest_plugin_root, file_name, &dest) {
             Ok(()) => {
                 copied += 1;
                 tracing::debug!(from = %src.display(), to = %dest.display(), "Copied plugin shared object");
@@ -391,8 +415,8 @@ mod tests {
         assert_eq!(overridden.staging_parent(), custom);
     }
 
-    #[tokio::test]
-    async fn copy_plugin_objects_counts_only_successful_copies() {
+    #[test]
+    fn copy_plugin_objects_counts_only_successful_copies() {
         let src_dir = tempfile::tempdir().unwrap();
         let dest = tempfile::tempdir().unwrap();
         let a = src_dir.path().join("liba.so");
@@ -401,15 +425,15 @@ mod tests {
         std::fs::write(&b, b"b").unwrap();
         let dest_root = Dir::open_ambient_dir(dest.path(), ambient_authority()).unwrap();
 
-        let copied = copy_plugin_shared_objects(&[a, b], &dest_root, dest.path()).await;
+        let copied = copy_plugin_shared_objects(&[a, b], &dest_root, dest.path());
 
         assert_eq!(copied, 2);
         assert!(dest.path().join("liba.so").exists());
         assert!(dest.path().join("libb.so").exists());
     }
 
-    #[tokio::test]
-    async fn copy_plugin_objects_returns_zero_when_every_copy_fails() {
+    #[test]
+    fn copy_plugin_objects_returns_zero_when_every_copy_fails() {
         let dest = tempfile::tempdir().unwrap();
         // Discovery found a candidate, but its source does not exist so the
         // copy fails. Pre-fix this still reported "Installed successfully"
@@ -418,14 +442,13 @@ mod tests {
         let dest_root = Dir::open_ambient_dir(dest.path(), ambient_authority()).unwrap();
 
         let copied =
-            copy_plugin_shared_objects(std::slice::from_ref(&missing), &dest_root, dest.path())
-                .await;
+            copy_plugin_shared_objects(std::slice::from_ref(&missing), &dest_root, dest.path());
 
         assert_eq!(copied, 0);
     }
 
-    #[tokio::test]
-    async fn copy_plugin_objects_counts_partial_success() {
+    #[test]
+    fn copy_plugin_objects_counts_partial_success() {
         let src_dir = tempfile::tempdir().unwrap();
         let dest = tempfile::tempdir().unwrap();
         let good = src_dir.path().join("libgood.so");
@@ -433,7 +456,7 @@ mod tests {
         let missing = src_dir.path().join("libmissing.so"); // never created
         let dest_root = Dir::open_ambient_dir(dest.path(), ambient_authority()).unwrap();
 
-        let copied = copy_plugin_shared_objects(&[good, missing], &dest_root, dest.path()).await;
+        let copied = copy_plugin_shared_objects(&[good, missing], &dest_root, dest.path());
 
         assert_eq!(copied, 1);
     }

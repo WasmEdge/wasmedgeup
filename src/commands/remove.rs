@@ -15,11 +15,10 @@ use crate::{
         normalize_absolute_path, resolve_install_path,
         runtime::{
             cap_file_matches, latest_usable_managed_version, managed_version_is_usable,
-            managed_versions, open_managed_version_dir,
+            managed_versions, mutate_installation, open_managed_version_dir,
         },
     },
     constants::{VERSION_STAGING_MARKER, VERSION_STAGING_MARKER_CONTENT},
-    error::join_err_to_io_error,
     fs::{
         open_cap_dir_nofollow, open_dir_nofollow as open_install_root, quarantine_entry,
         restore_quarantined_entry,
@@ -58,8 +57,8 @@ pub struct RemoveArgs {
 }
 
 impl CommandExecutor for RemoveArgs {
-    async fn execute(self, ctx: CommandContext) -> Result<()> {
-        let configured_target_dir = resolve_install_path(self.path)?;
+    async fn execute(mut self, ctx: CommandContext) -> Result<()> {
+        let configured_target_dir = resolve_install_path(self.path.take())?;
         let target_dir = normalize_absolute_path(&configured_target_dir)?;
         let versions_dir = target_dir.join("versions");
 
@@ -87,10 +86,38 @@ impl CommandExecutor for RemoveArgs {
             }
         };
 
+        if !self.all && self.version.is_empty() {
+            return Err(Error::InvalidPath {
+                path: "version".to_string(),
+                reason: "no version specified; provide a version or use --all".to_string(),
+            });
+        }
+
+        let version = if self.all {
+            None
+        } else {
+            Some(ctx.client.resolve_version(&self.version).await?)
+        };
+        mutate_installation(install_root, target_dir, move |install_root, target_dir| {
+            self.remove_installed(install_root, target_dir, configured_target_dir, version)
+        })
+        .await
+    }
+}
+
+impl RemoveArgs {
+    fn remove_installed(
+        self,
+        install_root: Dir,
+        target_dir: PathBuf,
+        configured_target_dir: PathBuf,
+        version: Option<Version>,
+    ) -> Result<()> {
+        let versions_dir = target_dir.join("versions");
         let versions_root = match open_cap_dir_nofollow(&install_root, Path::new("versions")) {
             Ok(versions_root) => versions_root,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                if self.all {
+                if version.is_none() {
                     return Err(Error::InvalidPath {
                         path: versions_dir.display().to_string(),
                         reason: "no WasmEdge installation found".to_string(),
@@ -111,14 +138,7 @@ impl CommandExecutor for RemoveArgs {
             }
         };
 
-        if !self.all && self.version.is_empty() {
-            return Err(Error::InvalidPath {
-                path: "version".to_string(),
-                reason: "no version specified; provide a version or use --all".to_string(),
-            });
-        }
-
-        if self.all {
+        let Some(version) = version else {
             tracing::debug!("Removing all installed versions");
             let managed_versions = managed_versions(&versions_root)?;
             let managed_links = managed_root_links(
@@ -128,8 +148,7 @@ impl CommandExecutor for RemoveArgs {
                 &configured_target_dir,
                 &managed_versions,
             )?;
-            remove_all_versions(&versions_root, &managed_versions).await?;
-            remove_managed_version_staging_directories(&versions_root).await?;
+            remove_all_versions(&versions_root, &managed_versions)?;
             let shell_cleanup = cleanup_shell_integration(
                 &install_root,
                 &target_dir,
@@ -145,7 +164,7 @@ impl CommandExecutor for RemoveArgs {
             )?;
             tracing::info!("All versions and configuration removed successfully");
             return Ok(());
-        }
+        };
 
         let managed_versions_before = managed_versions(&versions_root)?;
         let managed_links_before = managed_root_links(
@@ -160,15 +179,6 @@ impl CommandExecutor for RemoveArgs {
             .find(|link| link.name == "bin")
             .map(|link| link.version.clone());
 
-        let version = ctx
-            .client
-            .resolve_version(&self.version)
-            .await
-            .inspect_err(
-                |e| tracing::error!(error = %e.to_string(), "Failed to resolve version"),
-            )?;
-        tracing::debug!(%version, "Resolved version for use");
-
         let version_name = version.to_string();
         let version_path = versions_dir.join(&version_name);
         let removed = match versions_root.symlink_metadata(&version_name) {
@@ -182,7 +192,7 @@ impl CommandExecutor for RemoveArgs {
                             .to_string(),
                     });
                 };
-                remove_version_dir(version_dir).await?;
+                remove_version_dir(version_dir)?;
                 tracing::info!(version = %version, "Version removed successfully");
                 true
             }
@@ -218,8 +228,8 @@ impl CommandExecutor for RemoveArgs {
             )?;
             if partial_versions_remain {
                 tracing::info!(
-                    "No usable versions remain; configuration removed and partial installs preserved"
-                );
+                "No usable versions remain; configuration removed and partial installs preserved"
+            );
             } else {
                 tracing::info!("All versions and configuration removed successfully");
             }
@@ -256,20 +266,16 @@ impl CommandExecutor for RemoveArgs {
     }
 }
 
-async fn remove_all_versions(versions_dir: &Dir, managed_versions: &[Version]) -> Result<()> {
+fn remove_all_versions(versions_dir: &Dir, managed_versions: &[Version]) -> Result<()> {
+    let mut directories = Vec::new();
     for version in managed_versions {
         let name = version.to_string();
         if let Some(version_dir) = open_managed_version_dir(versions_dir, Path::new(&name))? {
-            remove_version_dir(version_dir).await?;
+            directories.push(version_dir);
         } else {
             tracing::debug!(%version, "Preserving version entry that is no longer managed");
         }
     }
-    Ok(())
-}
-
-async fn remove_managed_version_staging_directories(versions_dir: &Dir) -> Result<()> {
-    let mut staging_dirs = Vec::new();
 
     for entry in versions_dir.entries()? {
         let entry = entry?;
@@ -289,23 +295,27 @@ async fn remove_managed_version_staging_directories(versions_dir: &Dir) -> Resul
             VERSION_STAGING_MARKER,
             VERSION_STAGING_MARKER_CONTENT,
         )? {
-            staging_dirs.push((name, staging_dir));
+            directories.push(staging_dir);
         }
     }
 
-    for (name, staging_dir) in staging_dirs {
-        remove_version_dir(staging_dir).await?;
-        tracing::debug!(path = %name.display(), "Removed interrupted version staging directory");
+    // Fail before the first deletion if any version or interrupted staging
+    // directory is busy. Keep the pinned handles and locks through the batch.
+    #[cfg(target_os = "linux")]
+    let _locks = directories
+        .iter()
+        .map(super::runtime::lock_directory)
+        .collect::<Result<Vec<_>>>()?;
+    for directory in directories {
+        directory.remove_open_dir_all()?;
     }
     Ok(())
 }
 
-async fn remove_version_dir(version_dir: Dir) -> Result<()> {
+fn remove_version_dir(version_dir: Dir) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let _lock = super::runtime::lock_version(&version_dir)?;
-    tokio::task::spawn_blocking(move || version_dir.remove_open_dir_all())
-        .await
-        .map_err(join_err_to_io_error)??;
+    let _lock = super::runtime::lock_directory(&version_dir)?;
+    version_dir.remove_open_dir_all()?;
     Ok(())
 }
 
@@ -988,8 +998,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn pinned_version_handle_does_not_follow_replaced_entry() {
+    #[test]
+    fn pinned_version_handle_does_not_follow_replaced_entry() {
         let install = tempfile::tempdir().unwrap();
         let original_version = install.path().join("versions/0.14.1");
         std::fs::create_dir_all(&original_version).unwrap();
@@ -1011,7 +1021,7 @@ mod tests {
         .unwrap();
         symlink(&outside_version, install.path().join("versions/0.14.1")).unwrap();
 
-        remove_version_dir(version_dir).await.unwrap();
+        remove_version_dir(version_dir).unwrap();
 
         assert!(sentinel.exists(), "replacement symlink target must remain");
         assert!(

@@ -1,6 +1,6 @@
 use std::{
     io::{ErrorKind, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use cap_primitives::fs::FollowSymlinks;
@@ -289,15 +289,86 @@ pub(crate) fn record_platform(root: &Dir, platform: RecordedPlatform) -> std::io
     file.sync_data()
 }
 
+pub(crate) fn verify_version_directory(
+    versions_root: &Dir,
+    version_name: &Path,
+    version_dir: &Path,
+    pinned_version_root: &Dir,
+) -> Result<()> {
+    #[cfg(windows)]
+    let activation_handle = same_file::Handle::from_file(
+        crate::fs::open_cap_dir_identity_nofollow(versions_root, version_name).map_err(
+            |error| Error::InvalidPath {
+                path: version_dir.display().to_string(),
+                reason: format!("the version path changed before activation: {error}"),
+            },
+        )?,
+    )?;
+    #[cfg(not(windows))]
+    let activation_handle = {
+        let activation_root = crate::fs::open_cap_dir_nofollow(versions_root, version_name)
+            .map_err(|error| Error::InvalidPath {
+                path: version_dir.display().to_string(),
+                reason: format!("the version path changed before activation: {error}"),
+            })?;
+        same_file::Handle::from_file(activation_root.into_std_file())?
+    };
+
+    let pinned_handle =
+        same_file::Handle::from_file(pinned_version_root.try_clone()?.into_std_file())?;
+    if pinned_handle != activation_handle {
+        return Err(Error::InvalidPath {
+            path: version_dir.display().to_string(),
+            reason: "the version directory was replaced before activation".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Publication and removal change root links as well as the version tree.
+/// Let the worker own the directory, lock, and entire mutation. Dropping the
+/// awaiting future cannot release a lock halfway through a blocking operation.
+pub(crate) async fn mutate_installation(
+    root: Dir,
+    path: PathBuf,
+    mutation: impl FnOnce(Dir, PathBuf) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let _root_lock = lock_install_root(&root, &path)?;
+        mutation(root, path)
+    })
+    .await
+    .map_err(crate::error::join_err_to_io_error)?
+}
+
+/// The install root survives version deletion and is removed last, after link
+/// and shell cleanup. An opener may have pinned the old root before a removal.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_install_root(root: &Dir, path: &Path) -> Result<std::fs::File> {
+    let lock = lock_directory(root)?;
+    let current = open_dir_nofollow(path)?;
+    if same_file::Handle::from_file(current.into_std_file())?
+        != same_file::Handle::from_file(lock.try_clone()?)?
+    {
+        return Err(Error::InvalidPath {
+            path: path.display().to_string(),
+            reason: "the installation directory changed before it could be locked".into(),
+        });
+    }
+    Ok(lock)
+}
+
 /// Lock the pinned Linux directory itself, including across staging renames.
 /// A separate open description makes concurrent calls in this process contend
 /// too, without creating a lock file in an existing installation.
 #[cfg(target_os = "linux")]
-pub(crate) fn lock_version(root: &Dir) -> Result<std::fs::File> {
+pub(crate) fn lock_directory(root: &Dir) -> Result<std::fs::File> {
     let file = root.open(".")?.into_std();
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => std::io::Error::other(
-            "Another operation is modifying this WasmEdge version. Retry when it finishes.",
+            "Another operation is modifying this WasmEdge installation. Retry when it finishes.",
         ),
         std::fs::TryLockError::Error(error) => error,
     })?;
@@ -401,11 +472,65 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
         dir.create_dir("other").unwrap();
-        let lock = lock_version(&dir).unwrap();
-        assert!(lock_version(&dir).is_err());
-        assert!(lock_version(&dir.open_dir("other").unwrap()).is_ok());
+        let lock = lock_directory(&dir).unwrap();
+        assert!(lock_directory(&dir).is_err());
+        assert!(lock_directory(&dir.open_dir("other").unwrap()).is_ok());
+        let worker_lock = lock.try_clone().unwrap();
         drop(lock);
-        assert!(lock_version(&dir).is_ok());
+        assert!(lock_directory(&dir).is_err());
+        drop(worker_lock);
+        assert!(lock_directory(&dir).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_lock_rejects_a_directory_replaced_before_locking() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("install");
+        std::fs::create_dir(&path).unwrap();
+        let original = open_dir_nofollow(&path).unwrap();
+        std::fs::rename(&path, temp.path().join("previous")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            lock_install_root(&original, &path),
+            Err(Error::InvalidPath { .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_removal_holds_root_lock_through_cleanup() {
+        use std::{sync::mpsc, time::Duration};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().to_owned();
+        let root = open_dir_nofollow(&path).unwrap();
+        root.create_dir_all("versions/0.17.2").unwrap();
+        root.write("env", "pending cleanup").unwrap();
+        let (deleted, wait_for_delete) = mpsc::channel();
+        let (resume, wait_for_resume) = mpsc::channel();
+        let (done, wait_for_cleanup) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        let task = tokio::spawn(mutate_installation(
+            root.try_clone().unwrap(),
+            path.clone(),
+            move |root, _| {
+                root.remove_dir("versions/0.17.2")?;
+                deleted.send(()).unwrap();
+                wait_for_resume.recv_timeout(timeout).unwrap();
+                root.remove_file("env")?;
+                done.send(()).unwrap();
+                Ok(())
+            },
+        ));
+        wait_for_delete.recv_timeout(timeout).unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!root.exists("versions/0.17.2"));
+        assert!(lock_install_root(&root, &path).is_err());
+        assert!(root.exists("env"));
+        resume.send(()).unwrap();
+        wait_for_cleanup.recv_timeout(timeout).unwrap();
+        assert!(!root.exists("env"));
     }
 
     #[test]

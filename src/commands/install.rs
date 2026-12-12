@@ -6,14 +6,16 @@ use std::{
 use cap_primitives::fs::FollowSymlinks;
 use cap_std::fs::{Dir, OpenOptions};
 use clap::Parser;
-use tokio::fs;
 
 use crate::{
     api::{Asset, WasmEdgeApiClient},
     cli::{CommandContext, CommandExecutor},
     commands::{
         resolve_normalized_install_path,
-        runtime::{installed_version_root, record_platform, recorded_platform, RecordedPlatform},
+        runtime::{
+            installed_version_root, mutate_installation, record_platform, recorded_platform,
+            verify_version_directory, RecordedPlatform,
+        },
     },
     constants::{
         VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT, VERSION_STAGING_MARKER,
@@ -85,7 +87,7 @@ impl CommandExecutor for InstallArgs {
     /// Returns an error if any step fails, such as download failure, extraction issues,
     /// or copying issues.
     #[tracing::instrument(name = "install", skip_all, fields(version = self.version))]
-    async fn execute(self, ctx: CommandContext) -> Result<()> {
+    async fn execute(mut self, ctx: CommandContext) -> Result<()> {
         let version = ctx
             .client
             .resolve_version(&self.version)
@@ -95,7 +97,7 @@ impl CommandExecutor for InstallArgs {
             )?;
         tracing::debug!(%version, "Resolved version for installation");
 
-        let target_dir = resolve_normalized_install_path(self.path)?;
+        let target_dir = resolve_normalized_install_path(self.path.take())?;
         shell_utils::validate_shell_configuration_path(&target_dir)?;
         let existing = installed_version_root(&target_dir, &version)?;
         let installed = match &existing {
@@ -136,7 +138,7 @@ impl CommandExecutor for InstallArgs {
         // The source path for copying is either:
         //   - <workspace>/ (for archives with root-level files)
         //   - <workspace>/WasmEdge-<version>-<os>/ (for nested archives)
-        let tmpbase = self.tmpdir.unwrap_or_else(default_tmpdir);
+        let tmpbase = self.tmpdir.take().unwrap_or_else(default_tmpdir);
         let workspace = crate::fs::create_temp_workspace(&tmpbase, &asset.install_name)
             .inspect_err(
                 |e| tracing::error!(error = %e.to_string(), "Failed to create temporary workspace"),
@@ -186,6 +188,23 @@ impl CommandExecutor for InstallArgs {
                 });
             }
         };
+        mutate_installation(install_root, target_dir, move |root, path| {
+            self.publish_runtime(root, path, workspace, version, platform)
+        })
+        .await
+    }
+}
+
+impl InstallArgs {
+    fn publish_runtime(
+        self,
+        install_root: Dir,
+        target_dir: PathBuf,
+        workspace: tempfile::TempDir,
+        version: semver::Version,
+        platform: Option<RecordedPlatform>,
+    ) -> Result<()> {
+        let tmpdir = workspace.path().to_path_buf();
         if !crate::fs::can_write_to_cap_directory(&install_root) {
             tracing::debug!(path = %target_dir.display(), "Cannot write to target directory");
             return Err(crate::commands::insufficient_permissions(
@@ -196,12 +215,12 @@ impl CommandExecutor for InstallArgs {
         }
         tracing::debug!(target_dir = %target_dir.display(), "Verified target directory");
 
-        let mut read_dir = fs::read_dir(&tmpdir).await?;
+        let mut read_dir = std::fs::read_dir(&tmpdir)?;
         let mut source_dir = tmpdir.clone();
 
-        if let Some(entry) = read_dir.next_entry().await? {
+        if let Some(entry) = read_dir.next().transpose()? {
             let file_name = entry.file_name().into_string().unwrap_or_default();
-            if file_name.starts_with("WasmEdge-") && entry.file_type().await?.is_dir() {
+            if file_name.starts_with("WasmEdge-") && entry.file_type()?.is_dir() {
                 source_dir = entry.path();
             } else if !matches!(file_name.as_str(), "bin" | "lib64" | "include" | "lib") {
                 tracing::debug!(found_file = %file_name, "Unexpected file found in archive");
@@ -235,10 +254,10 @@ impl CommandExecutor for InstallArgs {
         #[cfg(target_os = "linux")]
         let _staging_lock = staged_version
             .as_ref()
-            .map(|stage| super::runtime::lock_version(stage))
+            .map(|stage| super::runtime::lock_directory(stage))
             .transpose()?;
         #[cfg(target_os = "linux")]
-        let _lock = super::runtime::lock_version(&version_root)?;
+        let _lock = super::runtime::lock_directory(&version_root)?;
         if staged_version.is_none() {
             let current = reinstall_platform(&version_root, &version, self.os, self.arch)?;
             if current != platform {
@@ -250,7 +269,7 @@ impl CommandExecutor for InstallArgs {
             write_version_marker(&version_root, &version_dir)?;
         }
 
-        crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir).await?;
+        crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir)?;
         if let (Some(_), Some(platform)) = (&staged_version, platform) {
             record_platform(&version_root, platform)?;
         }
@@ -278,7 +297,7 @@ impl CommandExecutor for InstallArgs {
         }
 
         tracing::debug!("Creating version symlinks");
-        open_version_directory_for_activation(
+        verify_version_directory(
             &versions_root,
             Path::new(&version_name),
             &version_dir,
@@ -410,43 +429,6 @@ fn publish_version_directory(
         tracing::warn!(%error, "Failed to remove empty version staging directory");
     }
     Ok(pinned_version_root)
-}
-
-fn open_version_directory_for_activation(
-    versions_root: &Dir,
-    version_name: &Path,
-    version_dir: &Path,
-    pinned_version_root: &Dir,
-) -> Result<()> {
-    #[cfg(windows)]
-    let activation_handle = same_file::Handle::from_file(
-        crate::fs::open_cap_dir_identity_nofollow(versions_root, version_name).map_err(
-            |error| Error::InvalidPath {
-                path: version_dir.display().to_string(),
-                reason: format!("the version path changed before activation: {error}"),
-            },
-        )?,
-    )?;
-    #[cfg(not(windows))]
-    let activation_handle = {
-        let activation_root = crate::fs::open_cap_dir_nofollow(versions_root, version_name)
-            .map_err(|error| Error::InvalidPath {
-                path: version_dir.display().to_string(),
-                reason: format!("the version path changed before activation: {error}"),
-            })?;
-        same_file::Handle::from_file(activation_root.into_std_file())?
-    };
-
-    let pinned_handle =
-        same_file::Handle::from_file(pinned_version_root.try_clone()?.into_std_file())?;
-    if pinned_handle != activation_handle {
-        return Err(Error::InvalidPath {
-            path: version_dir.display().to_string(),
-            reason: "the version directory was replaced before activation".to_string(),
-        });
-    }
-
-    Ok(())
 }
 
 fn write_version_staging_marker(staging: &Dir) -> Result<()> {
@@ -587,7 +569,7 @@ mod tests {
             &version_dir,
         )
         .unwrap();
-        open_version_directory_for_activation(
+        verify_version_directory(
             &versions_root,
             Path::new("0.14.1"),
             &version_dir,
@@ -648,7 +630,7 @@ mod tests {
             claim_version_directory(&versions_root, Path::new("0.14.1"), &version_dir).unwrap();
 
         assert!(staging.is_none());
-        open_version_directory_for_activation(
+        verify_version_directory(
             &versions_root,
             Path::new("0.14.1"),
             &version_dir,
@@ -673,7 +655,7 @@ mod tests {
         std::fs::create_dir(&version_dir).unwrap();
         std::fs::write(version_dir.join("attacker-runtime"), "replacement").unwrap();
 
-        let result = open_version_directory_for_activation(
+        let result = verify_version_directory(
             &versions_root,
             Path::new("0.14.1"),
             &version_dir,

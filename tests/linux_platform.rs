@@ -76,3 +76,41 @@ fn platform_and_version_conflicts_do_not_modify_the_runtime() {
     );
     assert!(!root.join("plugin").exists());
 }
+
+#[test]
+fn busy_versions_block_activation_and_removal_before_any_mutation() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".wasmedge");
+    let versions = root.join("versions");
+    for tag in ["0.17.2", "0.18.1"] {
+        let bin = versions.join(tag).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("wasmedge"), tag).unwrap();
+    }
+    run(home.path(), &["use", "0.17.2"], true);
+    // Test both positions without relying on filesystem enumeration order.
+    for tag in ["0.17.2", "0.18.1"] {
+        let lock = fs::File::open(versions.join(tag)).unwrap();
+        lock.try_lock().unwrap();
+        for args in [["use", tag], ["remove", "--all"]] {
+            assert!(run(home.path(), &args, false).contains("Another operation"));
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("bin/wasmedge")).unwrap(),
+            "0.17.2"
+        );
+        assert!(versions.join("0.18.1/bin/wasmedge").exists());
+    }
+    let lock = fs::File::open(&root).unwrap();
+    lock.try_lock().unwrap();
+    for args in [["use", "0.18.1"], ["remove", "0.17.2"], ["remove", "--all"]] {
+        assert!(run(home.path(), &args, false).contains("Another operation"));
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("bin/wasmedge")).unwrap(),
+        "0.17.2"
+    );
+    drop(lock);
+    run(home.path(), &["remove", "--all"], true);
+    assert!(!root.exists());
+}
