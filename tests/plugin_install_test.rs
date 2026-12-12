@@ -91,9 +91,24 @@ async fn run_plugin_install_smoke(no_verify: bool) {
         .expect("resolve latest failed");
 
     let specs = system::detect();
-    let key =
-        plugin_platform_key(&specs.os, &resolved_version).expect("compute plugin platform key");
-    let candidates = ["wasi_crypto", "wasi_nn", "wasi_logging"];
+    let key = if matches!(specs.os.os_type, TargetOS::Linux | TargetOS::Ubuntu) {
+        let marker = install_dir
+            .join("versions")
+            .join(resolved_version.to_string())
+            .join(wasmedgeup::constants::LINUX_BUILD_MARKER);
+        std::fs::read_to_string(marker)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    } else {
+        plugin_platform_key(&specs.os, &resolved_version).expect("compute plugin platform key")
+    };
+    let candidates = [
+        "wasi_crypto",
+        "wasmedge_zlib",
+        "wasi_nn-ggml",
+        "wasi_logging",
+    ];
     let http = reqwest::Client::new();
     let mut chosen: Option<String> = None;
     for name in candidates {
@@ -224,7 +239,7 @@ async fn test_plugin_install_rejects_unowned_semver_directory_before_download() 
 }
 
 /// The hint `plugin install` gives when `plugin` is not published for a 0.18.1
-/// runtime installed without a recorded Linux build, so from manylinux.
+/// runtime installed from manylinux on Linux.
 async fn unpublished_plugin_hint(plugin: &str) -> String {
     let tmpdir = tempdir().unwrap();
     let install_dir = tmpdir.path().join("install_target");
@@ -232,6 +247,14 @@ async fn unpublished_plugin_hint(plugin: &str) -> String {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("wasmedge"), "runtime").unwrap();
 
+    #[cfg(target_os = "linux")]
+    std::fs::write(
+        bin.parent()
+            .unwrap()
+            .join(wasmedgeup::constants::LINUX_BUILD_MARKER),
+        format!("manylinux_2_28_{}\n", std::env::consts::ARCH),
+    )
+    .unwrap();
     let args = PluginInstallArgs {
         plugins: vec![PluginVersion::Name(plugin.to_string())],
         tmpdir: Some(tmpdir.path().to_path_buf()),

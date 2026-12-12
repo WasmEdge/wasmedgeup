@@ -1,15 +1,7 @@
 use crate::error::{Error, Result};
 use crate::system::spec::{LibcKind, OsSpec};
-use crate::target::{LinuxBuild, TargetArch, TargetOS};
+use crate::target::{linux::LinuxPlatform, TargetArch, TargetOS};
 use semver::Version;
-
-/// Convert architecture to string representation.
-fn arch_to_string(arch: &TargetArch) -> &'static str {
-    match arch {
-        TargetArch::X86_64 => "x86_64",
-        TargetArch::Aarch64 => "aarch64",
-    }
-}
 
 /// Convert architecture to Darwin-specific string (arm64 vs aarch64).
 fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
@@ -24,8 +16,16 @@ fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
 /// Rules:
 /// - macOS: darwin_<darwin-major>-<arch> when available (fallback: darwin_<arch>)
 /// - Windows: windows_x86_64 on x86_64
-/// - Linux (glibc): the key of the build `install` prefers, see [`linux_plugin_platform_key`]
+/// - Linux (glibc): preview a version in the historical release inventory.
 pub fn plugin_platform_key(os: &OsSpec, runtime_version: &Version) -> Result<String> {
+    platform_for_release(os, runtime_version, &[])
+}
+
+pub(crate) fn platform_for_release(
+    os: &OsSpec,
+    version: &Version,
+    files: &[String],
+) -> Result<String> {
     match os.os_type {
         TargetOS::Darwin => {
             let darwin_arch = arch_to_darwin_string(&os.arch);
@@ -46,40 +46,20 @@ pub fn plugin_platform_key(os: &OsSpec, runtime_version: &Version) -> Result<Str
                 arch: format!("{:?}", os.arch),
             }),
         },
-        TargetOS::Linux | TargetOS::Ubuntu => linux_plugin_platform_key(
-            os,
-            LinuxBuild::preferred(os.os_type, os.arch, runtime_version),
-            runtime_version,
-        ),
+        TargetOS::Linux | TargetOS::Ubuntu => {
+            let platform = LinuxPlatform::resolve(version, os.os_type, os.arch, false, files)?;
+            linux_plugin_platform_key(os, platform)
+        }
     }
 }
 
-/// Plugin platform key for a runtime installed from the Linux `build` (glibc only):
-/// - Ubuntu: ubuntu20.04_<arch>
-/// - manylinux, <= 0.14.x: manylinux2014_<arch>
-/// - manylinux, >= 0.15.x: manylinux_2_28_<arch>
-pub fn linux_plugin_platform_key(
-    os: &OsSpec,
-    build: LinuxBuild,
-    runtime_version: &Version,
-) -> Result<String> {
+/// Use the complete recorded key, including the target architecture.
+pub fn linux_plugin_platform_key(os: &OsSpec, platform: LinuxPlatform) -> Result<String> {
     if !matches!(os.libc.kind, LibcKind::Glibc) {
         return Err(Error::UnsupportedPlatform {
             os: format!("{:?}", os.os_type),
             arch: format!("{:?}", os.arch),
         });
     }
-    let platform = match build {
-        LinuxBuild::Ubuntu => "ubuntu20.04",
-        LinuxBuild::Manylinux => {
-            let rc_boundary =
-                Version::parse("0.15.0-rc.0").map_err(|source| Error::SemVer { source })?;
-            if runtime_version < &rc_boundary {
-                "manylinux2014"
-            } else {
-                "manylinux_2_28"
-            }
-        }
-    };
-    Ok(format!("{platform}_{}", arch_to_string(&os.arch)))
+    Ok(platform.key().to_owned())
 }

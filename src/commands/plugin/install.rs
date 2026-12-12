@@ -5,17 +5,13 @@ use clap::{value_parser, Args};
 use walkdir::WalkDir;
 
 use crate::api::{is_missing_asset, plugin_archive_name, plugin_asset_url, WasmEdgeApiClient};
-use crate::system::plugins::{linux_plugin_platform_key, plugin_platform_key};
 use crate::system::OsSpec;
-use crate::target::{LinuxBuild, TargetArch, TargetOS};
+use crate::target::{linux::LinuxPlatform, TargetArch, TargetOS};
 use crate::{
     cli::{CommandContext, CommandExecutor},
     commands::{
         path_argument, resolve_normalized_install_path,
-        runtime::{
-            open_install_root, open_versions_root, runtime_linux_build,
-            select_usable_managed_runtime,
-        },
+        runtime::{open_install_root, open_versions_root, select_usable_managed_runtime},
     },
     error::{Error, Result},
     fs as wfs, system,
@@ -26,7 +22,7 @@ use super::version::PluginVersion;
 
 #[derive(Debug, Args)]
 pub struct PluginInstallArgs {
-    /// Space-separated names and versions of plugins to install, e.g. `plugin1 plugin2@version`
+    /// Plugin names. An explicit `name@version` must match the runtime release.
     #[arg(value_parser = value_parser!(PluginVersion))]
     pub plugins: Vec<PluginVersion>,
 
@@ -74,7 +70,7 @@ impl CommandExecutor for PluginInstallArgs {
     ///
     /// # Steps
     /// 1. Resolve the target runtime version (either a specific version or the latest installed one).
-    /// 2. Detect the host system specs and compute the plugin platform key (version-aware for Linux manylinux baseline and Darwin major on macOS).
+    /// 2. Resolve the installed platform and validate all requested versions.
     /// 3. For each requested plugin, construct the release asset URL and download it to a temporary workspace.
     /// 4. Unpack the archive into the workspace.
     /// 5. Discover plugin artifacts and copy them into `versions/<version>/plugin`.
@@ -123,8 +119,18 @@ impl CommandExecutor for PluginInstallArgs {
             ));
         }
 
-        let specs = system::detect();
-        let build = plugin_build(&version_root, &specs.os)?;
+        let names = matching_plugins(&self.plugins, &runtime_version)?;
+        let (os, _, _) = system::os::detect_os();
+        #[cfg(target_os = "linux")]
+        let _lock = crate::commands::runtime::lock_version(&version_root)?;
+        let os_key = super::installed_platform(&version_root, &runtime_version, &os)?;
+        let pver = runtime_version.to_string();
+        let checksums = if self.no_verify {
+            tracing::warn!("Skipping plugin checksum verification due to --no-verify flag");
+            None
+        } else {
+            Some(ctx.client.release_checksums(&pver).await?)
+        };
         let dest_plugin = version_dir.join("plugin");
         let dest_plugin_root =
             wfs::open_or_create_cap_dir_nofollow(&version_root, Path::new("plugin")).map_err(
@@ -138,7 +144,7 @@ impl CommandExecutor for PluginInstallArgs {
         // Windows ships zip archives; other platforms ship tar.gz. The local
         // boolean is named for the *archive format* (what the call sites
         // actually need) rather than the host OS.
-        let is_zip = matches!(specs.os.os_type, crate::target::TargetOS::Windows);
+        let is_zip = matches!(os.os_type, crate::target::TargetOS::Windows);
 
         // One exclusive, randomized root per run holds every plugin's staging
         // directory. It is created directly under the trusted temp dir (not a
@@ -147,22 +153,7 @@ impl CommandExecutor for PluginInstallArgs {
         // end of this method or on any early return.
         let staging_parent = self.staging_parent();
         let plugins_root = wfs::create_temp_workspace(&staging_parent, "wasmedgeup-plugins")?;
-        for plugin in &self.plugins {
-            // Keep the plugin's own version typed: when the user passes
-            // `plugin@version`, the version may differ from `runtime_version`
-            // and `plugin_platform_key` is version-aware (manylinux2014 vs
-            // manylinux_2_28 boundary at 0.15). Computing os_key against the
-            // runtime once would build wrong URLs for `plugin@<older>`
-            // installs.
-            let (name, pver_semver) = match plugin {
-                PluginVersion::Name(n) => (n.as_str(), runtime_version.clone()),
-                PluginVersion::NameAndVersion(n, v) => (n.as_str(), v.clone()),
-            };
-            let pver = pver_semver.to_string();
-            let os_key = match build {
-                Some(build) => linux_plugin_platform_key(&specs.os, build, &pver_semver)?,
-                None => plugin_platform_key(&specs.os, &pver_semver)?,
-            };
+        for name in names {
             tracing::debug!(%name, %pver, platform_key = %os_key, "Resolved plugin asset platform key");
 
             let url = plugin_asset_url(name, &pver, &os_key, is_zip)?;
@@ -187,12 +178,12 @@ impl CommandExecutor for PluginInstallArgs {
                 }
                 let mut hint = switch_build_hint(
                     &runtime_version,
-                    build,
-                    &specs.os,
+                    &os_key,
+                    &os,
                     self.path.as_ref().map(|_| target_dir.as_path()),
                 );
                 if !hint.is_empty()
-                    && !ubuntu_build_publishes(&ctx.client, name, &pver_semver, &specs.os).await?
+                    && !ubuntu_build_publishes(&ctx.client, name, &runtime_version, &os).await?
                 {
                     hint.clear();
                 }
@@ -213,20 +204,10 @@ impl CommandExecutor for PluginInstallArgs {
                     source,
                 })?;
 
-            if self.no_verify {
-                tracing::warn!(plugin = %name, "Skipping plugin checksum verification due to --no-verify flag");
-            } else {
+            if let Some(checksums) = &checksums {
                 let archive_name = plugin_archive_name(name, &pver, &os_key, is_zip);
-                let expected = ctx
-                    .client
-                    .get_archive_checksum(&pver, &archive_name)
-                    .await
-                    .inspect_err(
-                        |e| tracing::error!(error = %e, "Failed to get plugin checksum"),
-                    )?;
-                tracing::debug!(plugin = %name, checksum = %expected, "Got plugin checksum");
+                let expected = checksums.get(&archive_name)?;
                 WasmEdgeApiClient::verify_file_checksum(&mut file, &expected).await?;
-                tracing::debug!(plugin = %name, "Plugin checksum verified");
             }
 
             wfs::extract_archive(file, workspace_dir).await?;
@@ -286,12 +267,23 @@ pub(super) fn select_runtime_version(
     select_usable_managed_runtime(versions_root, requested, "<none installed>")
 }
 
-/// The Linux build to download plugins from, which must match the runtime's.
-fn plugin_build(version_root: &Dir, os: &OsSpec) -> Result<Option<LinuxBuild>> {
-    if !matches!(os.os_type, TargetOS::Linux | TargetOS::Ubuntu) {
-        return Ok(None);
-    }
-    Ok(Some(runtime_linux_build(version_root)?))
+fn matching_plugins<'a>(
+    plugins: &'a [PluginVersion],
+    runtime: &semver::Version,
+) -> Result<Vec<&'a str>> {
+    plugins
+        .iter()
+        .map(|plugin| match plugin {
+            PluginVersion::NameAndVersion(name, version) if version != runtime => {
+                Err(Error::PluginVersionMismatch {
+                    plugin: name.clone(),
+                    version: version.to_string(),
+                    runtime: runtime.to_string(),
+                })
+            }
+            PluginVersion::Name(name) | PluginVersion::NameAndVersion(name, _) => Ok(name.as_str()),
+        })
+        .collect()
 }
 
 /// Whether the Ubuntu build publishes `plugin` at `version` for the Linux `os`.
@@ -301,8 +293,16 @@ async fn ubuntu_build_publishes(
     version: &semver::Version,
     os: &OsSpec,
 ) -> Result<bool> {
-    let platform = linux_plugin_platform_key(os, LinuxBuild::Ubuntu, version)?;
-    let url = plugin_asset_url(plugin, &version.to_string(), &platform, false)?;
+    let Ok(platform) = client
+        .runtime_asset(version, Some(TargetOS::Ubuntu), os.arch)
+        .await
+    else {
+        return Ok(false);
+    };
+    let Some(key) = platform.linux_platform else {
+        return Ok(false);
+    };
+    let url = plugin_asset_url(plugin, &version.to_string(), key.key(), false)?;
     Ok(client.head_ok(url).await)
 }
 
@@ -312,11 +312,11 @@ async fn ubuntu_build_publishes(
 /// is the install root the user chose with `--path`.
 fn switch_build_hint(
     runtime: &semver::Version,
-    build: Option<LinuxBuild>,
+    key: &str,
     os: &OsSpec,
     install_path: Option<&Path>,
 ) -> String {
-    if build != Some(LinuxBuild::Manylinux)
+    if !LinuxPlatform::parse(key).is_some_and(|p| p.os() == TargetOS::Linux && p.arch() == os.arch)
         || !matches!(
             (os.os_type, os.arch),
             (TargetOS::Ubuntu, TargetArch::X86_64)
@@ -453,40 +453,32 @@ mod tests {
     }
 
     #[test]
-    fn plugins_follow_the_recorded_runtime_build() {
-        let root = tempfile::tempdir().unwrap();
-        let version_root = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
-        assert_eq!(
-            plugin_build(&version_root, &os_spec(TargetOS::Ubuntu)).unwrap(),
-            Some(LinuxBuild::Manylinux)
-        );
-
-        crate::commands::runtime::record_linux_build(&version_root, LinuxBuild::Ubuntu).unwrap();
-        assert_eq!(
-            plugin_build(&version_root, &os_spec(TargetOS::Linux)).unwrap(),
-            Some(LinuxBuild::Ubuntu)
-        );
-        assert_eq!(
-            plugin_build(&version_root, &os_spec(TargetOS::Darwin)).unwrap(),
-            None
-        );
+    fn validate_the_whole_batch_before_installing() {
+        let runtime = semver::Version::new(0, 17, 2);
+        let mut batch = vec!["a".parse().unwrap(), "b@0.17.2".parse().unwrap()];
+        assert_eq!(matching_plugins(&batch, &runtime).unwrap(), ["a", "b"]);
+        batch.push("c@0.17.2-rc.1".parse().unwrap());
+        assert!(matches!(
+            matching_plugins(&batch, &runtime),
+            Err(Error::PluginVersionMismatch { .. })
+        ));
     }
 
     #[test]
     fn only_manylinux_runtimes_on_ubuntu_x86_64_suggest_switching_builds() {
         let runtime = semver::Version::parse("0.17.2").unwrap();
         let ubuntu = os_spec(TargetOS::Ubuntu);
-        let hint = switch_build_hint(&runtime, Some(LinuxBuild::Manylinux), &ubuntu, None);
+        let hint = switch_build_hint(&runtime, "manylinux_2_28_x86_64", &ubuntu, None);
         assert!(hint.contains("`wasmedgeup remove 0.17.2`"), "{hint}");
         assert!(hint.contains("`wasmedgeup install 0.17.2`"), "{hint}");
 
         let mut ubuntu_aarch64 = os_spec(TargetOS::Ubuntu);
         ubuntu_aarch64.arch = crate::target::TargetArch::Aarch64;
         let no_hint = [
-            (Some(LinuxBuild::Ubuntu), ubuntu),
-            (Some(LinuxBuild::Manylinux), os_spec(TargetOS::Linux)),
-            (Some(LinuxBuild::Manylinux), ubuntu_aarch64),
-            (None, os_spec(TargetOS::Darwin)),
+            ("ubuntu20.04_x86_64", ubuntu),
+            ("manylinux_2_28_x86_64", os_spec(TargetOS::Linux)),
+            ("manylinux_2_28_x86_64", ubuntu_aarch64),
+            ("darwin_arm64", os_spec(TargetOS::Darwin)),
         ];
         for (build, os) in no_hint {
             assert_eq!(
@@ -502,7 +494,7 @@ mod tests {
         let runtime = semver::Version::parse("0.17.2").unwrap();
         let hint = switch_build_hint(
             &runtime,
-            Some(LinuxBuild::Manylinux),
+            "manylinux_2_28_x86_64",
             &os_spec(TargetOS::Ubuntu),
             Some(Path::new("/opt/it's wasmedge")),
         );

@@ -36,3 +36,25 @@ impl CommandExecutor for PluginCli {
         }
     }
 }
+
+/// A managed runtime's platform always takes precedence over host detection.
+/// Linux installations without a record cannot safely be paired with plugins.
+fn installed_platform(
+    root: &cap_std::fs::Dir,
+    version: &semver::Version,
+    os: &crate::system::OsSpec,
+) -> Result<String> {
+    use super::runtime::{recorded_platform, require_platform};
+    use crate::system::plugins::{linux_plugin_platform_key, plugin_platform_key};
+    use crate::target::TargetOS;
+    if matches!(os.os_type, TargetOS::Linux | TargetOS::Ubuntu) {
+        return linux_plugin_platform_key(os, require_platform(root, version)?);
+    }
+    if let Some(platform) = recorded_platform(root)? {
+        return Err(Error::UnsupportedPlatform {
+            os: platform.key().into(),
+            arch: format!("{:?}", platform.arch()),
+        });
+    }
+    plugin_platform_key(os, version)
+}
