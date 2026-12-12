@@ -318,10 +318,7 @@ impl WasmEdgeApiClient {
             .context(RequestSnafu {
                 resource: "checksums",
             })?;
-        Ok(Checksums {
-            tag: tag.into(),
-            content,
-        })
+        Ok(Checksums::new(tag, content))
     }
 
     /// Thin wrapper over [`get_archive_checksum`] for callers that already
@@ -570,6 +567,13 @@ pub(crate) struct Checksums {
 }
 
 impl Checksums {
+    pub(crate) fn new(tag: &str, content: String) -> Self {
+        Self {
+            tag: tag.into(),
+            content,
+        }
+    }
+
     pub(crate) fn get(&self, archive: &str) -> Result<String> {
         for line in self.content.lines() {
             let mut fields = line.split_whitespace();
