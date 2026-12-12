@@ -45,6 +45,11 @@ pub struct WasmEdgeApiClient {
 /// different configuration simply replaces it.
 static HTTP_CLIENT: Mutex<Option<((u64, u64), Client)>> = Mutex::new(None);
 
+enum Probe {
+    Checksum,
+    Archive,
+}
+
 /// Maximum response body accepted by the release publication GET fallback.
 const MAX_PUBLICATION_PROBE_BODY_BYTES: u64 = 1024 * 1024;
 
@@ -151,6 +156,10 @@ impl WasmEdgeApiClient {
     /// HEAD first; retry as GET when HEAD is rejected or fails at transport.
     /// 404/410 means the file is not published. Other GET errors propagate.
     async fn is_release_published(client: &Client, url: Url) -> Result<bool> {
+        Self::probe(client, url, Probe::Checksum).await
+    }
+
+    async fn probe(client: &Client, url: Url, kind: Probe) -> Result<bool> {
         match client.head(url.clone()).send().await {
             Ok(head) if is_missing_status(head.status()) => return Ok(false),
             Ok(head) if head.status().is_success() => return Ok(true),
@@ -166,7 +175,12 @@ impl WasmEdgeApiClient {
             ),
         }
 
-        let get = client.get(url).send().await.context(RequestSnafu {
+        let mut request = client.get(url);
+        if matches!(kind, Probe::Archive) {
+            // The real download verifies the archive. A probe needs only its status.
+            request = request.header(reqwest::header::RANGE, "bytes=0-0");
+        }
+        let get = request.send().await.context(RequestSnafu {
             resource: "release publication check",
         })?;
         if is_missing_status(get.status()) {
@@ -175,7 +189,9 @@ impl WasmEdgeApiClient {
         let get = get.error_for_status().context(RequestSnafu {
             resource: "release publication check",
         })?;
-        Self::consume_publication_probe_body(get).await?;
+        if matches!(kind, Probe::Checksum) {
+            Self::consume_publication_probe_body(get).await?;
+        }
         Ok(true)
     }
 
@@ -422,14 +438,51 @@ impl WasmEdgeApiClient {
         arch: TargetArch,
     ) -> Result<Asset> {
         let os = requested_os.unwrap_or_default();
-        let files = if matches!(os, TargetOS::Linux | TargetOS::Ubuntu)
-            && LinuxPlatform::history(version).is_none()
+        let explicit = requested_os.is_some();
+        if !matches!(os, TargetOS::Linux | TargetOS::Ubuntu)
+            || LinuxPlatform::history(version).is_some()
         {
-            self.github_release_files(&version.to_string()).await?
-        } else {
-            Vec::new()
-        };
-        Asset::resolve(version, os, arch, requested_os.is_some(), &files)
+            return Asset::resolve(version, os, arch, explicit, &[]);
+        }
+        let files = self.github_release_files(&version.to_string()).await;
+        self.live_runtime_asset(version, os, arch, explicit, files, Asset::url)
+            .await
+    }
+
+    async fn live_runtime_asset(
+        &self,
+        version: &Version,
+        os: TargetOS,
+        arch: TargetArch,
+        explicit: bool,
+        metadata: Result<Vec<String>>,
+        url: impl Fn(&Asset) -> Result<Url>,
+    ) -> Result<Asset> {
+        match metadata {
+            Ok(files) => return Asset::resolve(version, os, arch, explicit, &files),
+            Err(Error::Request { source, .. })
+                if matches!(
+                    source.status(),
+                    Some(reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS)
+                ) =>
+            {
+                tracing::debug!(%version, "Release metadata unavailable, probing the CDN")
+            }
+            Err(error) => return Err(error),
+        }
+
+        let client = self.http_client()?;
+        for platform in LinuxPlatform::candidates(os, arch, explicit) {
+            let asset = Asset::linux(version, platform);
+            if Self::probe(&client, url(&asset)?, Probe::Archive).await? {
+                return Ok(asset);
+            }
+        }
+        Err(Error::RuntimeNotPublished {
+            version: version.to_string(),
+            os: format!("{os:?}"),
+            arch: format!("{arch:?}"),
+        })
     }
 
     /// Returns `true` if `url` responds with a successful status to HEAD
@@ -1206,6 +1259,77 @@ mod tests {
                 .iter()
                 .map(|(_, path)| path.clone())
                 .collect()
+        }
+    }
+
+    async fn metadata_failure(server: &StubServer, status: u16) -> Result<Vec<String>> {
+        Client::new()
+            .get(server.url(&format!("/200/{status}/metadata")))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .context(RequestSnafu {
+                resource: "release metadata",
+            })?;
+        unreachable!("expected a failing metadata response")
+    }
+
+    #[tokio::test]
+    async fn rate_limited_metadata_uses_the_same_build_preferences_on_the_cdn() {
+        let server = StubServer::start();
+        let client = WasmEdgeApiClient::default();
+        let version = v("0.18.2-rc.2");
+        let resolve = |explicit, metadata| {
+            client.live_runtime_asset(
+                &version,
+                TargetOS::Ubuntu,
+                TargetArch::X86_64,
+                explicit,
+                metadata,
+                |asset| {
+                    let status = if asset.archive_name.contains("ubuntu") {
+                        "404/500"
+                    } else {
+                        "405/oversize"
+                    };
+                    Ok(server.url(&format!("/{status}/{}", asset.archive_name)))
+                },
+            )
+        };
+        let asset = resolve(false, metadata_failure(&server, 429).await)
+            .await
+            .unwrap();
+        assert_eq!(
+            asset.archive_name,
+            "WasmEdge-0.18.2-rc.2-manylinux2014_x86_64.tar.gz"
+        );
+        assert_eq!(server.methods(), ["GET", "HEAD", "HEAD", "GET"]);
+        assert!(server.paths()[1].ends_with("ubuntu20.04_x86_64.tar.gz"));
+        assert!(matches!(
+            resolve(true, metadata_failure(&server, 403).await).await,
+            Err(Error::RuntimeNotPublished { .. })
+        ));
+        assert_eq!(&server.methods()[4..], ["GET", "HEAD"]);
+    }
+
+    #[tokio::test]
+    async fn operational_errors_do_not_change_the_selected_build() {
+        for status in [500, 429] {
+            let server = StubServer::start();
+            let metadata = metadata_failure(&server, status).await;
+            let result = WasmEdgeApiClient::default()
+                .live_runtime_asset(
+                    &v("9.0.0"),
+                    TargetOS::Ubuntu,
+                    TargetArch::X86_64,
+                    false,
+                    metadata,
+                    |_| Ok(server.url("/500/503/archive")),
+                )
+                .await;
+            assert!(matches!(result, Err(Error::Request { .. })));
+            assert_eq!(server.methods().len(), if status == 500 { 1 } else { 3 });
         }
     }
 

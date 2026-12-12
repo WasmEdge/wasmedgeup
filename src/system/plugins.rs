@@ -16,7 +16,11 @@ fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
 /// Rules:
 /// - macOS: darwin_<darwin-major>-<arch> when available (fallback: darwin_<arch>)
 /// - Windows: windows_x86_64 on x86_64
-/// - Linux (glibc): preview a version in the historical release inventory.
+/// - Linux (glibc): only tags in the bundled release inventory are available offline.
+///
+/// For other Linux tags this returns [`Error::RuntimeNotPublished`] even if
+/// the archive exists online. Use [`crate::api::WasmEdgeApiClient::runtime_asset`]
+/// and its `linux_platform` field for live resolution.
 pub fn plugin_platform_key(os: &OsSpec, runtime_version: &Version) -> Result<String> {
     platform_for_release(os, runtime_version, &[])
 }

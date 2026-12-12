@@ -76,39 +76,31 @@ impl LinuxPlatform {
         files: &[String],
     ) -> Result<Self> {
         let history = Self::history(version);
-        Self::select(version, os, arch, explicit, |p| match history {
-            Some(keys) => keys.split_whitespace().any(|key| key == p.key()),
-            None => files.contains(&p.archive(version)),
-        })
-    }
-
-    /// Prefer the platform with the wider plugin selection for each architecture.
-    /// When both manylinux builds exist, keep the 2014 baseline (e.g. 0.14.0).
-    /// An explicit OS restricts the candidates to that build family.
-    fn select(
-        version: &Version,
-        os: TargetOS,
-        arch: TargetArch,
-        explicit: bool,
-        published: impl Fn(Self) -> bool,
-    ) -> Result<Self> {
-        let [ubuntu, old, new] = Self::builds(arch);
-        let order: &[_] = match (os, explicit, arch) {
-            (TargetOS::Ubuntu, true, _) => &[ubuntu],
-            (TargetOS::Ubuntu, false, TargetArch::X86_64) => &[ubuntu, old, new],
-            (TargetOS::Ubuntu, false, TargetArch::Aarch64) => &[old, new, ubuntu],
-            (TargetOS::Linux, _, _) => &[old, new],
-            _ => &[],
-        };
-        order
-            .iter()
-            .copied()
-            .find(|&p| published(p))
+        Self::candidates(os, arch, explicit)
+            .into_iter()
+            .find(|p| match history {
+                Some(keys) => keys.split_whitespace().any(|key| key == p.key()),
+                None => files.contains(&p.archive(version)),
+            })
             .ok_or_else(|| Error::RuntimeNotPublished {
                 version: version.to_string(),
                 os: format!("{os:?}"),
                 arch: format!("{arch:?}"),
             })
+    }
+
+    /// Prefer the platform with the wider plugin selection for each architecture.
+    /// When both manylinux builds exist, keep the 2014 baseline (e.g. 0.14.0).
+    /// An explicit OS restricts the candidates to that build family.
+    pub(crate) fn candidates(os: TargetOS, arch: TargetArch, explicit: bool) -> Vec<Self> {
+        let [ubuntu, old, new] = Self::builds(arch);
+        match (os, explicit, arch) {
+            (TargetOS::Ubuntu, true, _) => vec![ubuntu],
+            (TargetOS::Ubuntu, false, TargetArch::X86_64) => vec![ubuntu, old, new],
+            (TargetOS::Ubuntu, false, TargetArch::Aarch64) => vec![old, new, ubuntu],
+            (TargetOS::Linux, _, _) => vec![old, new],
+            _ => vec![],
+        }
     }
 }
 
