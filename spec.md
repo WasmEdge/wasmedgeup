@@ -206,9 +206,12 @@ Just remove the installed plugins.
 
 On Linux, `plugin list` uses the same installation and platform as
 `plugin install`. Use `--runtime` with an uninstalled version to preview the
-default platform. The list shows plugins from the GitHub release and marks
-archives without a matching checksum as unverified. Use `--name` to filter
-by plugin name or `--all` to include names published only for other platforms.
+default platform.
+
+On all platforms, `plugin list` marks a published plugin as
+`unverified (requires --no-verify)` if the release lacks `SHA256SUM` or a
+valid checksum for that exact archive. Use `--name` to filter by plugin
+name or `--all` to include names published only for other platforms.
 A published archive can still require additional host libraries.
 
 ```sh

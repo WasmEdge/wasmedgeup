@@ -1,4 +1,4 @@
-use crate::api::{plugin_archive_name, plugin_assets, WasmEdgeApiClient};
+use crate::api::{plugin_archive_name, plugin_assets, Checksums};
 use crate::cli::{CommandContext, CommandExecutor};
 use crate::commands::{
     resolve_normalized_install_path,
@@ -11,7 +11,6 @@ use crate::prelude::*;
 use crate::system;
 use crate::system::plugins::platform_for_release;
 use crate::system::OsSpec;
-use crate::target::TargetOS;
 use clap::Args;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -64,13 +63,17 @@ impl CommandExecutor for PluginListArgs {
             None => platform_for_release(&os, &version, &files)?,
         };
 
-        let mut rows = plugin_rows(&files, &runtime, &platform, self.name.as_deref(), self.all);
-        if matches!(os.os_type, TargetOS::Linux | TargetOS::Ubuntu)
-            && rows.iter().any(|row| row.status == "available")
-        {
-            mark_unverified(&ctx.client, &runtime, &platform, &mut rows).await?;
-        }
-        print_plugin_table(&rows, &runtime, &platform, self.all);
+        let rows = plugin_rows(&files, &runtime, &platform, self.name.as_deref(), self.all);
+        let checksums = if rows.iter().any(|row| row.archive.is_some()) {
+            match ctx.client.release_checksums(&runtime).await {
+                Ok(sums) => Some(sums),
+                Err(Error::ChecksumNotFound { .. }) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        print_plugin_table(&rows, &runtime, &platform, self.all, checksums.as_ref());
         Ok(())
     }
 }
@@ -78,7 +81,20 @@ impl CommandExecutor for PluginListArgs {
 #[derive(Debug)]
 struct Row {
     name: String,
-    status: &'static str,
+    archive: Option<String>,
+}
+
+impl Row {
+    fn status(&self, checksums: Option<&Checksums>) -> &'static str {
+        let Some(archive) = &self.archive else {
+            return "not found";
+        };
+        if checksums.is_some_and(|sums| sums.get(archive).is_ok()) {
+            "available"
+        } else {
+            "unverified (requires --no-verify)"
+        }
+    }
 }
 
 /// List names from this release only. An archive on another platform can
@@ -100,11 +116,8 @@ fn plugin_rows(
         .into_iter()
         .filter_map(|name| {
             let archive = plugin_archive_name(&name, tag, platform, is_zip);
-            let available = files.contains(&archive);
-            (available || all).then_some(Row {
-                name,
-                status: if available { "available" } else { "not found" },
-            })
+            let archive = files.contains(&archive).then_some(archive);
+            (archive.is_some() || all).then_some(Row { name, archive })
         })
         .collect()
 }
@@ -117,29 +130,6 @@ fn installed_key(
     let root = installed_version_root(&resolve_normalized_install_path(path)?, version)?;
     root.map(|root| super::installed_platform(&root, version, os))
         .transpose()
-}
-
-async fn mark_unverified(
-    client: &WasmEdgeApiClient,
-    tag: &str,
-    platform: &str,
-    rows: &mut [Row],
-) -> Result<()> {
-    let checksums = match client.release_checksums(tag).await {
-        Ok(sums) => Some(sums),
-        Err(Error::ChecksumNotFound { .. }) => None,
-        Err(error) => return Err(error),
-    };
-    for row in rows.iter_mut().filter(|row| row.status == "available") {
-        let name = plugin_archive_name(&row.name, tag, platform, false);
-        if checksums
-            .as_ref()
-            .is_none_or(|sums| sums.get(&name).is_err())
-        {
-            row.status = "unverified (requires --no-verify)";
-        }
-    }
-    Ok(())
 }
 
 /// The latest runtime wasmedgeup installed under `path`.
@@ -159,7 +149,13 @@ fn latest_installed_runtime(path: Option<&Path>) -> Result<String> {
         })
 }
 
-fn print_plugin_table(rows: &[Row], runtime: &str, platform: &str, show_missing_hint: bool) {
+fn print_plugin_table(
+    rows: &[Row],
+    runtime: &str,
+    platform: &str,
+    show_missing_hint: bool,
+    checksums: Option<&Checksums>,
+) {
     const NAME_W: usize = 28;
     const VER_W: usize = 12;
     const STATUS_W: usize = 40;
@@ -185,7 +181,12 @@ fn print_plugin_table(rows: &[Row], runtime: &str, platform: &str, show_missing_
         "-".repeat(STATUS_W),
     );
     for r in rows {
-        println!("{:<NAME_W$} {:<VER_W$} {}", r.name, runtime, r.status,);
+        println!(
+            "{:<NAME_W$} {:<VER_W$} {}",
+            r.name,
+            runtime,
+            r.status(checksums)
+        );
     }
 }
 
@@ -226,7 +227,29 @@ mod tests {
         let rows = plugin_rows(&files, tag, &platform, None, false);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "wasi_crypto");
-        assert_eq!(rows[0].status, "available");
+        assert_eq!(rows[0].archive.as_ref(), Some(&files[1]));
+    }
+
+    #[test]
+    fn plugin_status_requires_a_checksum_for_the_exact_platform_archive() {
+        let tag = "0.15.0";
+        let digest = "ab".repeat(32);
+        let unverified = "unverified (requires --no-verify)";
+        for (platform, extension, wrong_extension) in [
+            ("darwin_arm64", "tar.gz", "zip"),
+            ("windows_x86_64", "zip", "tar.gz"),
+        ] {
+            let base = format!("WasmEdge-plugin-wasi_nn-ggml-{tag}-{platform}");
+            let files = [format!("{base}.{extension}")];
+            let rows = plugin_rows(&files, tag, platform, None, false);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status(None), unverified);
+
+            let wrong = Checksums::new(tag, format!("{digest}  {base}.{wrong_extension}"));
+            assert_eq!(rows[0].status(Some(&wrong)), unverified);
+            let matching = Checksums::new(tag, format!("{digest}  {}", files[0]));
+            assert_eq!(rows[0].status(Some(&matching)), "available");
+        }
     }
 
     #[test]
@@ -244,9 +267,11 @@ mod tests {
         let rows = plugin_rows(&files, tag, linux, None, true);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "wasi_crypto");
-        assert_eq!(rows[0].status, "available");
+        let sums = Checksums::new(tag, format!("{}  {}", "ab".repeat(32), files[1]));
+        assert_eq!(rows[0].status(Some(&sums)), "available");
         assert_eq!(rows[1].name, "wasi_nn-ggml-noavx");
-        assert_eq!(rows[1].status, "not found");
+        assert_eq!(rows[1].status(Some(&sums)), "not found");
+        assert_eq!(rows[1].status(None), "not found");
         assert_eq!(plugin_rows(&files, tag, linux, None, false).len(), 1);
         assert_eq!(
             plugin_rows(&files, tag, ubuntu, Some("wasi_nn-ggml-noavx"), false).len(),
