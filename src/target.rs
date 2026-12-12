@@ -41,7 +41,11 @@ impl TargetOS {
         let mut version_id = None;
         for line in os_release.lines() {
             if let Some((key, value)) = line.split_once('=') {
-                let value = value.trim().trim_matches('"');
+                let value = value.trim();
+                let value = ['"', '\'']
+                    .into_iter()
+                    .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+                    .unwrap_or(value);
                 match key.trim() {
                     "ID" => id = Some(value),
                     "VERSION_ID" => version_id = Some(value),
@@ -86,6 +90,9 @@ mod tests {
                 TargetOS::Ubuntu,
             ),
             ("ID=ubuntu\nVERSION_ID=20.04\n", TargetOS::Ubuntu),
+            ("ID='ubuntu'\nVERSION_ID='24.04'\n", TargetOS::Ubuntu),
+            ("ID='ubuntu'\nVERSION_ID='18.04'\n", TargetOS::Linux),
+            ("ID='ubuntu\nVERSION_ID='24.04'\n", TargetOS::Linux),
             ("ID=ubuntu\nVERSION_ID=\"18.04\"\n", TargetOS::Linux),
             (
                 "NAME=\"Linux Mint\"\nVERSION_ID=\"21.3\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
