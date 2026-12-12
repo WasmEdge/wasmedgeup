@@ -213,6 +213,23 @@ mod tests {
     }
 
     #[test]
+    fn preview_matches_plugins_to_the_available_runtime_for_an_unlisted_tag() {
+        let tag = "9.0.0-rc.1";
+        let files = [
+            "WasmEdge-9.0.0-rc.1-manylinux_2_28_x86_64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasi_crypto-9.0.0-rc.1-manylinux_2_28_x86_64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasi_nn-ggml-9.0.0-rc.1-ubuntu20.04_x86_64.tar.gz".to_owned(),
+        ];
+        let platform = platform_for_release(&ubuntu_x86_64(), &tag.parse().unwrap(), &files)
+            .expect("preview platform");
+        assert_eq!(platform, "manylinux_2_28_x86_64");
+        let rows = plugin_rows(&files, tag, &platform, None, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "wasi_crypto");
+        assert_eq!(rows[0].status, "available");
+    }
+
+    #[test]
     fn list_all_keeps_unavailable_plugins_separate() {
         let ubuntu = "ubuntu20.04_x86_64";
         let linux = "manylinux_2_28_x86_64";
