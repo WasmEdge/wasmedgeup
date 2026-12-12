@@ -52,7 +52,9 @@ For a fresh install, wasmedgeup picks the first published full runtime archive
 in the following order for the target architecture. The
 [release inventory](src/target/linux-releases.txt) groups the exact tags in
 [the release matrix](https://github.com/WasmEdge/wasmedgeup/issues/423).
-Other tags use the files published on GitHub. This also applies to prereleases.
+Other tags use the files published on GitHub. If the metadata API returns 403
+or 429, the installer checks the release download URLs in the same order.
+This also applies to prereleases.
 
 | Target | Build preference |
 | --- | --- |
@@ -62,7 +64,8 @@ Other tags use the files published on GitHub. This also applies to prereleases.
 | Explicit `--os ubuntu` | `ubuntu20.04` |
 
 A version keeps its full platform key, including the architecture, in
-`versions/<version>/.wasmedgeup-platform`. Reinstalling preserves this key.
+`versions/<version>/.wasmedgeup-platform`. This includes cross-target installs
+on Linux, such as `--os darwin --arch aarch64`. Reinstalling preserves this key.
 To change builds or architectures, choose a new `--path` or remove the version
 and install it again. Removing a version also removes its plugins.
 

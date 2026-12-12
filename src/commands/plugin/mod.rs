@@ -53,7 +53,7 @@ fn installed_platform(
     if let Some(platform) = recorded_platform(root)? {
         return Err(Error::UnsupportedPlatform {
             os: platform.key().into(),
-            arch: format!("{:?}", platform.arch()),
+            arch: format!("{:?}", platform.target().1),
         });
     }
     plugin_platform_key(os, version)

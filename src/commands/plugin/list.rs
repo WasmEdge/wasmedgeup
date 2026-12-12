@@ -192,7 +192,7 @@ fn print_plugin_table(rows: &[Row], runtime: &str, platform: &str, show_missing_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::runtime::record_platform;
+    use crate::commands::runtime::{record_platform, RecordedPlatform};
     use crate::system::{LibcKind, LibcSpec};
     use crate::target::linux::LinuxPlatform;
     use crate::target::{TargetArch, TargetOS};
@@ -255,7 +255,7 @@ mod tests {
         let version_root = Dir::open_ambient_dir(&version_dir, ambient_authority()).unwrap();
         record_platform(
             &version_root,
-            LinuxPlatform::parse("manylinux_2_28_aarch64").unwrap(),
+            RecordedPlatform::Linux(LinuxPlatform::parse("manylinux_2_28_aarch64").unwrap()),
         )
         .unwrap();
         assert_eq!(
