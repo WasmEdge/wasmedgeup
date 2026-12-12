@@ -1,20 +1,19 @@
-use crate::api::{plugin_asset_url, PluginAssetInfo, WasmEdgeApiClient};
+use crate::api::{plugin_archive_name, plugin_assets, WasmEdgeApiClient};
 use crate::cli::{CommandContext, CommandExecutor};
 use crate::commands::{
     resolve_normalized_install_path,
     runtime::{
-        installed_linux_build, latest_usable_managed_version, open_install_root, open_versions_root,
+        installed_version_root, latest_usable_managed_version, open_install_root,
+        open_versions_root,
     },
 };
 use crate::prelude::*;
 use crate::system;
-use crate::system::plugins::{linux_plugin_platform_key, plugin_platform_key};
-use crate::system::spec::{CpuClass, CpuFeature, SystemSpec};
+use crate::system::plugins::platform_for_release;
 use crate::system::OsSpec;
-use crate::target::{LinuxBuild, TargetOS};
+use crate::target::TargetOS;
 use clap::Args;
-use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Args)]
@@ -39,55 +38,38 @@ pub struct PluginListArgs {
 }
 
 impl PluginListArgs {
-    /// Pick the runtime tag: explicit `--runtime` wins; with `--path`, the
-    /// latest runtime installed there, which `plugin install --path` targets;
-    /// otherwise we ask `wasmedge --version` on PATH. Returns `RuntimeNotFound`
-    /// if PATH yields no value so the caller can surface an install hint.
-    ///
-    /// Takes `runtime_arg` by value to preserve the short-circuit
-    /// behaviour PR #265 fixed: passing `--runtime` must not pay for a
-    /// `wasmedge --version` subprocess spawn.
-    fn resolve_runtime_tag(runtime_arg: Option<String>, path: Option<&Path>) -> Result<String> {
-        if let Some(r) = runtime_arg {
-            return Ok(r);
+    /// Linux uses the same managed runtime as plugin install. An explicit
+    /// tag can also preview a release before installing it.
+    fn resolve_runtime_tag(runtime: Option<String>, path: Option<&Path>) -> Result<String> {
+        if let Some(tag) = runtime {
+            return Ok(tag);
         }
-        if let Some(path) = path {
+        if cfg!(target_os = "linux") || path.is_some() {
             return latest_installed_runtime(path);
         }
-        match system::toolchain::get_installed_wasmedge_version() {
-            Some(v) => Ok(v),
-            None => {
-                eprintln!(
-                    "WasmEdge runtime not found. Install a runtime first \
-                    (e.g., wasmedgeup install 0.15.0)."
-                );
-                Err(Error::RuntimeNotFound)
-            }
-        }
+        system::toolchain::get_installed_wasmedge_version().ok_or(Error::RuntimeNotFound)
     }
 }
 
 impl CommandExecutor for PluginListArgs {
     async fn execute(self, ctx: CommandContext) -> Result<()> {
-        let spec = system::detect();
         let runtime = Self::resolve_runtime_tag(self.runtime, self.path.as_deref())?;
-        let platform = resolve_platform_key(&runtime, &spec.os, self.path)?;
+        let version =
+            semver::Version::parse(&runtime).map_err(|source| Error::SemVer { source })?;
+        let (os, _, _) = system::os::detect_os();
+        let installed = installed_key(&version, &os, self.path)?;
+        let files = ctx.client.github_release_files(&runtime).await?;
+        let platform = match installed {
+            Some(key) => key,
+            None => platform_for_release(&os, &version, &files)?,
+        };
 
-        let hints = PluginHints::from_spec(&spec);
-        let assets = fetch_release_assets_or_warn(&ctx.client, &runtime).await;
-        let candidates = collect_plugin_candidates(&assets, &runtime, &hints, self.name.as_deref());
-
-        let mut rows = build_direct_rows(&assets, &runtime, &platform, self.name.as_deref());
-
-        if rows.is_empty() && self.all {
-            rows = build_probe_rows(&ctx.client, &candidates, &runtime, &platform, &hints).await?;
+        let mut rows = plugin_rows(&files, &runtime, &platform, self.name.as_deref(), self.all);
+        if matches!(os.os_type, TargetOS::Linux | TargetOS::Ubuntu)
+            && rows.iter().any(|row| row.status == "available")
+        {
+            mark_unverified(&ctx.client, &runtime, &platform, &mut rows).await?;
         }
-
-        rows.sort_by(|a, b| match a.name.cmp(&b.name) {
-            Ordering::Equal => version_desc(&a.version, &b.version),
-            other => other,
-        });
-
         print_plugin_table(&rows, &runtime, &platform, self.all);
         Ok(())
     }
@@ -96,44 +78,73 @@ impl CommandExecutor for PluginListArgs {
 #[derive(Debug)]
 struct Row {
     name: String,
-    version: String,
-    status: String,
+    status: &'static str,
 }
 
-/// Host hints that bias plugin ordering: the CUDA-first / noavx-preferred
-/// heuristics only make sense in context of the machine we're running on.
-struct PluginHints {
-    cuda: bool,
-    noavx: bool,
+/// List names from this release only. An archive on another platform can
+/// contribute a missing row for --all, but never makes a plugin available.
+fn plugin_rows(
+    files: &[String],
+    tag: &str,
+    platform: &str,
+    filter: Option<&str>,
+    all: bool,
+) -> Vec<Row> {
+    let names: BTreeSet<_> = plugin_assets(files, tag)
+        .into_iter()
+        .map(|asset| asset.plugin)
+        .filter(|name| filter.is_none_or(|filter| filter == name))
+        .collect();
+    let is_zip = platform.starts_with("windows_");
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let archive = plugin_archive_name(&name, tag, platform, is_zip);
+            let available = files.contains(&archive);
+            (available || all).then_some(Row {
+                name,
+                status: if available { "available" } else { "not found" },
+            })
+        })
+        .collect()
 }
 
-impl PluginHints {
-    fn from_spec(spec: &SystemSpec) -> Self {
-        let cuda = spec.accelerators.cuda_available;
-        let noavx = matches!(spec.cpu.class, CpuClass::NoAvx)
-            || !spec.cpu.features.contains(&CpuFeature::AVX);
-        Self { cuda, noavx }
+fn installed_key(
+    version: &semver::Version,
+    os: &OsSpec,
+    path: Option<PathBuf>,
+) -> Result<Option<String>> {
+    let root = installed_version_root(&resolve_normalized_install_path(path)?, version)?;
+    root.map(|root| super::installed_platform(&root, version, os))
+        .transpose()
+}
+
+async fn mark_unverified(
+    client: &WasmEdgeApiClient,
+    tag: &str,
+    platform: &str,
+    rows: &mut [Row],
+) -> Result<()> {
+    let checksums = match client.release_checksums(tag).await {
+        Ok(sums) => Some(sums),
+        Err(Error::ChecksumNotFound { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    for row in rows.iter_mut().filter(|row| row.status == "available") {
+        let name = plugin_archive_name(&row.name, tag, platform, false);
+        if checksums
+            .as_ref()
+            .is_none_or(|sums| sums.get(&name).is_err())
+        {
+            row.status = "unverified (requires --no-verify)";
+        }
     }
-}
-
-/// Parse `runtime` as semver and compute the platform key for plugin
-/// archives; both failures print a user-facing message before returning.
-/// A runtime installed under `path` lists the plugins of its own build.
-fn resolve_platform_key(runtime: &str, os: &OsSpec, path: Option<PathBuf>) -> Result<String> {
-    let v = semver::Version::parse(runtime).map_err(|source| {
-        eprintln!("Invalid runtime version '{runtime}' (expected semver like 0.15.0)");
-        Error::SemVer { source }
-    })?;
-    match installed_build(path, &v, os)? {
-        Some(build) => linux_plugin_platform_key(os, build, &v),
-        None => plugin_platform_key(os, &v),
-    }
-    .inspect_err(|e| eprintln!("{e}"))
+    Ok(())
 }
 
 /// The latest runtime wasmedgeup installed under `path`.
-fn latest_installed_runtime(path: &Path) -> Result<String> {
-    let install_path = resolve_normalized_install_path(Some(path.to_path_buf()))?;
+fn latest_installed_runtime(path: Option<&Path>) -> Result<String> {
+    let install_path = resolve_normalized_install_path(path.map(Path::to_path_buf))?;
     let latest = match open_install_root(&install_path)? {
         Some(install_root) => match open_versions_root(&install_root, &install_path)? {
             Some(versions_root) => latest_usable_managed_version(&versions_root)?,
@@ -146,130 +157,6 @@ fn latest_installed_runtime(path: &Path) -> Result<String> {
         .ok_or_else(|| Error::VersionNotFound {
             version: "<none installed>".to_string(),
         })
-}
-
-/// The Linux build of `version` when wasmedgeup installed it under `path`,
-/// or `None` when it is not installed there or the host is not Linux.
-fn installed_build(
-    path: Option<PathBuf>,
-    version: &semver::Version,
-    os: &OsSpec,
-) -> Result<Option<LinuxBuild>> {
-    if !matches!(os.os_type, TargetOS::Linux | TargetOS::Ubuntu) {
-        return Ok(None);
-    }
-    installed_linux_build(&resolve_normalized_install_path(path)?, version)
-}
-
-/// Query GitHub's releases API; a failure is logged but not propagated —
-/// the command degrades gracefully to an empty list in that case.
-async fn fetch_release_assets_or_warn(
-    client: &WasmEdgeApiClient,
-    runtime: &str,
-) -> Vec<PluginAssetInfo> {
-    match client.github_release_assets(runtime).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(error = %e, tag = %runtime, "failed to fetch plugin release assets");
-            eprintln!("failed to fetch release assets for tag {runtime}: {e}");
-            Vec::new()
-        }
-    }
-}
-
-/// Distinct plugin names present in `assets` for `runtime`, filtered by
-/// `name_filter` when set, then sorted by [`order_plugins`] which biases
-/// toward hardware-appropriate ggml variants.
-fn collect_plugin_candidates(
-    assets: &[PluginAssetInfo],
-    runtime: &str,
-    hints: &PluginHints,
-    name_filter: Option<&str>,
-) -> Vec<String> {
-    let mut name_set: HashSet<String> = HashSet::new();
-    for a in assets {
-        if a.version == runtime {
-            name_set.insert(a.plugin.clone());
-        }
-    }
-    let mut candidates: Vec<String> = name_set.into_iter().collect();
-    if let Some(filter) = name_filter {
-        candidates.retain(|p| p == filter);
-    }
-    candidates.sort_by(|a, b| order_plugins(a, b, hints.cuda, hints.noavx));
-    candidates
-}
-
-/// Rows derived directly from GitHub asset metadata — no network
-/// speculation. An asset qualifies when its tag matches `runtime`, its
-/// platform is `platform`, and it passes the name filter.
-fn build_direct_rows(
-    assets: &[PluginAssetInfo],
-    runtime: &str,
-    platform: &str,
-    name_filter: Option<&str>,
-) -> Vec<Row> {
-    assets
-        .iter()
-        .filter(|a| a.version == runtime)
-        .filter(|a| a.platform == platform)
-        .filter(|a| match name_filter {
-            Some(filter) => a.plugin == filter,
-            None => true,
-        })
-        .map(|a| Row {
-            name: a.plugin.clone(),
-            version: a.version.clone(),
-            status: "available".to_string(),
-        })
-        .collect()
-}
-
-/// When `--all` is set and no direct rows exist, probe speculative URLs
-/// (tar.gz + zip for `platform`) per candidate so the user sees which
-/// combinations exist and which don't.
-async fn build_probe_rows(
-    client: &WasmEdgeApiClient,
-    candidates: &[String],
-    runtime: &str,
-    platform: &str,
-    hints: &PluginHints,
-) -> Result<Vec<Row>> {
-    let mut rows: Vec<Row> = Vec::new();
-    for name in candidates {
-        for probe in probes_for(name, hints) {
-            let url_targz = plugin_asset_url(probe, runtime, platform, false)?;
-            let url_zip = plugin_asset_url(probe, runtime, platform, true)?;
-            let available = client.head_ok(url_targz).await || client.head_ok(url_zip).await;
-            rows.push(Row {
-                name: probe.to_string(),
-                version: runtime.to_string(),
-                status: if available {
-                    format!("available ({platform})")
-                } else {
-                    format!("not found ({platform})")
-                },
-            });
-        }
-    }
-    Ok(rows)
-}
-
-/// Which name variants to try for a given plugin base name. For the ggml
-/// plugin we prefer cuda or noavx variants when the host hints indicate
-/// they'd work better; other plugins just probe themselves.
-fn probes_for<'a>(name: &'a str, hints: &PluginHints) -> Vec<&'a str> {
-    if name == "wasi_nn-ggml" {
-        if hints.cuda {
-            vec!["wasi_nn-ggml-cuda", "wasi_nn-ggml"]
-        } else if hints.noavx {
-            vec!["wasi_nn-ggml-noavx", "wasi_nn-ggml"]
-        } else {
-            vec!["wasi_nn-ggml"]
-        }
-    } else {
-        vec![name]
-    }
 }
 
 fn print_plugin_table(rows: &[Row], runtime: &str, platform: &str, show_missing_hint: bool) {
@@ -298,38 +185,16 @@ fn print_plugin_table(rows: &[Row], runtime: &str, platform: &str, show_missing_
         "-".repeat(STATUS_W),
     );
     for r in rows {
-        println!("{:<NAME_W$} {:<VER_W$} {}", r.name, r.version, r.status,);
+        println!("{:<NAME_W$} {:<VER_W$} {}", r.name, runtime, r.status,);
     }
-}
-
-fn version_desc(a: &str, b: &str) -> Ordering {
-    match (semver::Version::parse(a), semver::Version::parse(b)) {
-        (Ok(va), Ok(vb)) => vb.cmp(&va),
-        _ => b.cmp(a),
-    }
-}
-
-fn order_plugins(a: &str, b: &str, cuda: bool, noavx: bool) -> Ordering {
-    let rank = |name: &str| -> i32 {
-        if cuda && name.contains("ggml-cuda") {
-            return 0;
-        }
-        if noavx && name.contains("ggml-noavx") {
-            return 1;
-        }
-        if name.contains("ggml") {
-            return 2;
-        }
-        3
-    };
-    rank(a).cmp(&rank(b)).then(a.cmp(b))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::runtime::record_linux_build;
+    use crate::commands::runtime::record_platform;
     use crate::system::{LibcKind, LibcSpec};
+    use crate::target::linux::LinuxPlatform;
     use crate::target::{TargetArch, TargetOS};
     use cap_std::{ambient_authority, fs::Dir};
 
@@ -348,6 +213,31 @@ mod tests {
     }
 
     #[test]
+    fn list_all_keeps_unavailable_plugins_separate() {
+        let ubuntu = "ubuntu20.04_x86_64";
+        let linux = "manylinux_2_28_x86_64";
+        let tag = "0.18.1";
+        let files = [
+            plugin_archive_name("wasi_crypto", tag, ubuntu, false),
+            plugin_archive_name("wasi_crypto", tag, linux, false),
+            plugin_archive_name("wasi_nn-ggml-noavx", tag, ubuntu, false),
+            plugin_archive_name("wasi_nn-ggml-noavx", tag, linux, true),
+            plugin_archive_name("wrong-version", "0.17.2", linux, false),
+        ];
+        let rows = plugin_rows(&files, tag, linux, None, true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "wasi_crypto");
+        assert_eq!(rows[0].status, "available");
+        assert_eq!(rows[1].name, "wasi_nn-ggml-noavx");
+        assert_eq!(rows[1].status, "not found");
+        assert_eq!(plugin_rows(&files, tag, linux, None, false).len(), 1);
+        assert_eq!(
+            plugin_rows(&files, tag, ubuntu, Some("wasi_nn-ggml-noavx"), false).len(),
+            1
+        );
+    }
+
+    #[test]
     fn platform_follows_the_installed_runtime_build() {
         let root = tempfile::tempdir().unwrap();
         let version_dir = root.path().join("versions").join("0.17.2");
@@ -355,14 +245,24 @@ mod tests {
         std::fs::write(version_dir.join("bin").join("wasmedge"), "runtime").unwrap();
         let ubuntu = ubuntu_x86_64();
         let key = |runtime: &str| {
-            resolve_platform_key(runtime, &ubuntu, Some(root.path().to_path_buf())).unwrap()
+            installed_key(
+                &semver::Version::parse(runtime).unwrap(),
+                &ubuntu,
+                Some(root.path().to_path_buf()),
+            )
         };
-
-        assert_eq!(key("0.17.2"), "manylinux_2_28_x86_64");
+        assert!(matches!(key("0.17.2"), Err(Error::UnknownPlatform { .. })));
         let version_root = Dir::open_ambient_dir(&version_dir, ambient_authority()).unwrap();
-        record_linux_build(&version_root, LinuxBuild::Ubuntu).unwrap();
-        assert_eq!(key("0.17.2"), "ubuntu20.04_x86_64");
-        assert_eq!(key("0.18.1"), "ubuntu20.04_x86_64");
+        record_platform(
+            &version_root,
+            LinuxPlatform::parse("manylinux_2_28_aarch64").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            key("0.17.2").unwrap().as_deref(),
+            Some("manylinux_2_28_aarch64")
+        );
+        assert_eq!(key("0.18.1").unwrap(), None);
     }
 
     #[test]
@@ -390,7 +290,11 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.path(), root.path().join("versions")).unwrap();
 
         assert!(matches!(
-            resolve_platform_key("0.17.2", &ubuntu_x86_64(), Some(root.path().to_path_buf())),
+            installed_key(
+                &semver::Version::new(0, 17, 2),
+                &ubuntu_x86_64(),
+                Some(root.path().to_path_buf())
+            ),
             Err(Error::InvalidPath { .. })
         ));
     }

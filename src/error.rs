@@ -92,6 +92,26 @@ pub enum Error {
     ))]
     NoPublishedReleasesFound,
 
+    #[snafu(display("No runtime archive for WasmEdge {version} on {os} {arch}"))]
+    RuntimeNotPublished {
+        version: String,
+        os: String,
+        arch: String,
+    },
+
+    #[snafu(display("WasmEdge {version} has no valid platform record. Use a new --path or explicitly remove and reinstall this version."))]
+    UnknownPlatform { version: String },
+
+    #[snafu(display("WasmEdge {version} is installed for {platform}. Use a new --path or explicitly remove this version before changing its platform."))]
+    PlatformConflict { version: String, platform: String },
+
+    #[snafu(display("Plugin '{plugin}' {version} must match runtime {runtime}"))]
+    PluginVersionMismatch {
+        plugin: String,
+        version: String,
+        runtime: String,
+    },
+
     #[snafu(display("No plugins specified for installation"))]
     NoPluginsSpecified,
 

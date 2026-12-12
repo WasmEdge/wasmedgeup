@@ -2,7 +2,7 @@ use semver::Version;
 use wasmedgeup::system::cpu::{classify, parse_flags};
 use wasmedgeup::system::plugins::{linux_plugin_platform_key, plugin_platform_key};
 use wasmedgeup::system::{self, CpuClass, CpuFeature, LibcKind, LibcSpec, OsSpec};
-use wasmedgeup::target::{LinuxBuild, TargetArch, TargetOS};
+use wasmedgeup::target::{linux::LinuxPlatform, TargetArch, TargetOS};
 
 fn probe_version() -> Version {
     Version::parse("0.15.0").expect("0.15.0 is valid semver")
@@ -160,7 +160,11 @@ fn test_plugin_platform_key_follows_the_preferred_linux_build() {
     let v = semver::Version::parse("0.18.1").unwrap();
     let cases = [
         (TargetOS::Ubuntu, TargetArch::X86_64, "ubuntu20.04_x86_64"),
-        (TargetOS::Ubuntu, TargetArch::Aarch64, "ubuntu20.04_aarch64"),
+        (
+            TargetOS::Ubuntu,
+            TargetArch::Aarch64,
+            "manylinux_2_28_aarch64",
+        ),
         (TargetOS::Linux, TargetArch::X86_64, "manylinux_2_28_x86_64"),
         (
             TargetOS::Linux,
@@ -178,21 +182,20 @@ fn test_plugin_platform_key_follows_the_preferred_linux_build() {
 fn test_linux_plugin_platform_key_uses_the_runtime_build() {
     let ubuntu_host = glibc_os(TargetOS::Ubuntu, TargetArch::X86_64);
     let debian_host = glibc_os(TargetOS::Linux, TargetArch::X86_64);
-    let v017 = semver::Version::parse("0.17.2").unwrap();
-    let v014 = semver::Version::parse("0.14.1").unwrap();
-
-    let key = linux_plugin_platform_key(&ubuntu_host, LinuxBuild::Manylinux, &v017).unwrap();
-    assert_eq!(key, "manylinux_2_28_x86_64");
-    let key = linux_plugin_platform_key(&ubuntu_host, LinuxBuild::Manylinux, &v014).unwrap();
-    assert_eq!(key, "manylinux2014_x86_64");
-    let key = linux_plugin_platform_key(&debian_host, LinuxBuild::Ubuntu, &v014).unwrap();
-    assert_eq!(key, "ubuntu20.04_x86_64");
+    for (host, key) in [
+        (&ubuntu_host, "manylinux_2_28_x86_64"),
+        (&ubuntu_host, "manylinux2014_aarch64"),
+        (&debian_host, "ubuntu20.04_x86_64"),
+    ] {
+        let platform = LinuxPlatform::parse(key).unwrap();
+        assert_eq!(linux_plugin_platform_key(host, platform).unwrap(), key);
+    }
 }
 
 #[test]
 fn test_linux_plugin_platform_key_rejects_musl() {
     let mut os = glibc_os(TargetOS::Ubuntu, TargetArch::X86_64);
     os.libc.kind = LibcKind::Musl;
-    let v = semver::Version::parse("0.18.1").unwrap();
-    assert!(linux_plugin_platform_key(&os, LinuxBuild::Ubuntu, &v).is_err());
+    let platform = LinuxPlatform::parse("ubuntu20.04_x86_64").unwrap();
+    assert!(linux_plugin_platform_key(&os, platform).is_err());
 }

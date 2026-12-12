@@ -12,12 +12,8 @@ use crate::{
     api::{Asset, WasmEdgeApiClient},
     cli::{CommandContext, CommandExecutor},
     commands::{
-        path_argument,
-        plugin::utils::installed_plugin_files,
         resolve_normalized_install_path,
-        runtime::{
-            installed_linux_build, installed_version_root, record_linux_build, runtime_linux_build,
-        },
+        runtime::{installed_version_root, record_platform, recorded_platform},
     },
     constants::{
         VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT, VERSION_STAGING_MARKER,
@@ -25,7 +21,7 @@ use crate::{
     },
     prelude::*,
     shell_utils,
-    target::{LinuxBuild, TargetArch, TargetOS},
+    target::{linux::LinuxPlatform, TargetArch, TargetOS},
 };
 
 fn default_tmpdir() -> PathBuf {
@@ -51,14 +47,14 @@ pub struct InstallArgs {
 
     /// Set the target OS for the WasmEdge runtime
     ///
-    /// `wasmedgeup` will detect the OS of your host system by default, but keeps
-    /// the Linux build of a version that is already installed.
+    /// Defaults to the host OS. Ubuntu ARM64 prefers manylinux. An explicit
+    /// Linux or Ubuntu target requires that build. Reinstalls keep their platform.
     #[arg(short, long)]
     pub os: Option<TargetOS>,
 
     /// Set the target architecture for the WasmEdge runtime
     ///
-    /// `wasmedgeup` will detect the architecture of your host system by default.
+    /// Defaults to the recorded Linux architecture or the host architecture.
     #[arg(short, long)]
     pub arch: Option<TargetArch>,
 
@@ -89,7 +85,7 @@ impl CommandExecutor for InstallArgs {
     /// Returns an error if any step fails, such as download failure, extraction issues,
     /// or copying issues.
     #[tracing::instrument(name = "install", skip_all, fields(version = self.version))]
-    async fn execute(mut self, ctx: CommandContext) -> Result<()> {
+    async fn execute(self, ctx: CommandContext) -> Result<()> {
         let version = ctx
             .client
             .resolve_version(&self.version)
@@ -99,33 +95,27 @@ impl CommandExecutor for InstallArgs {
             )?;
         tracing::debug!(%version, "Resolved version for installation");
 
-        let path_given = self.path.is_some();
-        let target_dir = resolve_normalized_install_path(self.path.take())?;
+        let target_dir = resolve_normalized_install_path(self.path)?;
         shell_utils::validate_shell_configuration_path(&target_dir)?;
-        let os = match self.os {
-            Some(os) => os,
-            None => default_target_os(TargetOS::default(), &target_dir, &version)?,
-        };
-        let arch = self.arch.get_or_insert_default();
-        tracing::debug!(?os, ?arch, "Host OS and architecture detected");
-        let linux_build = matches!(os, TargetOS::Linux | TargetOS::Ubuntu)
-            .then(|| LinuxBuild::preferred(os, *arch, &version));
-        let plugins_warning = match linux_build {
-            Some(build) => plugins_kept_across_builds(&target_dir, &version, build)?.map(
-                |(installed, plugins)| {
-                    kept_plugins_warning(
-                        &version,
-                        installed,
-                        build,
-                        &plugins,
-                        path_given.then_some(target_dir.as_path()),
-                    )
-                },
-            ),
+        let existing = installed_version_root(&target_dir, &version)?;
+        let installed = match &existing {
+            Some(root) => reinstall_platform(root, &version, self.os, self.arch)?,
             None => None,
         };
-
-        let asset = Asset::new(&version, &os, arch);
+        let asset = match installed {
+            Some(platform) => Asset::linux(&version, platform),
+            None => {
+                ctx.client
+                    .runtime_asset(&version, self.os, self.arch.unwrap_or_default())
+                    .await?
+            }
+        };
+        let checksum = if self.no_verify {
+            tracing::warn!("Skipping checksum retrieval and verification due to --no-verify flag");
+            None
+        } else {
+            Some(ctx.client.get_release_checksum(&version, &asset).await?)
+        };
 
         // Stage this installation in an isolated temporary workspace with a
         // randomized name (see `create_temp_workspace`) for isolation between
@@ -148,18 +138,7 @@ impl CommandExecutor for InstallArgs {
             .inspect_err(|e| tracing::error!(error = %e.to_string(), "Failed to download asset"))?
             .into_file();
 
-        if self.no_verify {
-            tracing::warn!("Skipping checksum retrieval and verification due to --no-verify flag");
-        } else {
-            let expected_checksum = ctx
-                .client
-                .get_release_checksum(&version, &asset)
-                .await
-                .inspect_err(
-                    |e| tracing::error!(error = %e.to_string(), "Failed to get checksum"),
-                )?;
-            tracing::debug!(%expected_checksum, "Got release checksum");
-
+        if let Some(expected_checksum) = checksum {
             WasmEdgeApiClient::verify_file_checksum(&mut file, &expected_checksum)
                 .await
                 .inspect_err(
@@ -238,12 +217,29 @@ impl CommandExecutor for InstallArgs {
         let version_dir = versions_dir.join(&version_name);
         let (version_root, staged_version) =
             claim_version_directory(&versions_root, Path::new(&version_name), &version_dir)?;
-        tracing::debug!(version_dir = %version_dir.display(), "Claimed version directory");
+        // A different process may have installed this version during download.
+        // Check the pinned directory again while holding the same lock as plugins.
+        #[cfg(target_os = "linux")]
+        let _staging_lock = staged_version
+            .as_ref()
+            .map(|stage| super::runtime::lock_version(stage))
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        let _lock = super::runtime::lock_version(&version_root)?;
+        if staged_version.is_none() {
+            let current = reinstall_platform(&version_root, &version, self.os, self.arch)?;
+            if current != asset.linux_platform {
+                return Err(Error::InvalidPath {
+                    path: version_dir.display().to_string(),
+                    reason: "the installed platform changed during download".into(),
+                });
+            }
+            write_version_marker(&version_root, &version_dir)?;
+        }
 
-        tracing::debug!(source_dir = %source_dir.display(), "Start copying files to version directory");
         crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir).await?;
-        if let Some(build) = linux_build {
-            record_linux_build(&version_root, build)?;
+        if let (Some(_), Some(platform)) = (&staged_version, asset.linux_platform) {
+            record_platform(&version_root, platform)?;
         }
         // Keep the exact directory copied above pinned through publication and
         // activation. On Windows the staging handle itself performs the
@@ -288,69 +284,35 @@ impl CommandExecutor for InstallArgs {
             "Installed WasmEdge {version}\nInstall root: {}",
             target_dir.display()
         );
-        if let Some(warning) = plugins_warning {
-            tracing::warn!("{warning}");
-        }
-
         Ok(())
     }
 }
 
-/// The OS to install for without `--os`: the host's, except that a version
-/// already installed here for Linux keeps its build, as the plugins installed
-/// for it may not load into a runtime from the other build.
-fn default_target_os(
-    host: TargetOS,
-    target_dir: &Path,
+/// An installed Linux platform is immutable, even if no plugins are present.
+/// Omitted flags preserve both the archive family and the target architecture.
+fn reinstall_platform(
+    root: &Dir,
     version: &semver::Version,
-) -> Result<TargetOS> {
-    if !matches!(host, TargetOS::Linux | TargetOS::Ubuntu) {
-        return Ok(host);
-    }
-    Ok(match installed_linux_build(target_dir, version)? {
-        Some(LinuxBuild::Manylinux) => TargetOS::Linux,
-        Some(LinuxBuild::Ubuntu) => TargetOS::Ubuntu,
-        None => host,
-    })
-}
-
-/// The build `version` is installed from under `target_dir` and the plugins
-/// installed for it, when installing it from `build` changes the build: the
-/// runtime is replaced, but its plugins stay.
-fn plugins_kept_across_builds(
-    target_dir: &Path,
-    version: &semver::Version,
-    build: LinuxBuild,
-) -> Result<Option<(LinuxBuild, Vec<String>)>> {
-    let Some(version_root) = installed_version_root(target_dir, version)? else {
+    os: Option<TargetOS>,
+    arch: Option<TargetArch>,
+) -> Result<Option<LinuxPlatform>> {
+    let Some(installed) = recorded_platform(root)? else {
+        if cfg!(target_os = "linux") || matches!(os, Some(TargetOS::Linux | TargetOS::Ubuntu)) {
+            return Err(Error::UnknownPlatform {
+                version: version.to_string(),
+            });
+        }
         return Ok(None);
     };
-    let installed = runtime_linux_build(&version_root)?;
-    if installed == build {
-        return Ok(None);
+    if os.is_some_and(|os| os != installed.os())
+        || arch.is_some_and(|arch| arch != installed.arch())
+    {
+        return Err(Error::PlatformConflict {
+            version: version.to_string(),
+            platform: installed.key().into(),
+        });
     }
-    let plugins = installed_plugin_files(&version_root);
-    Ok((!plugins.is_empty()).then_some((installed, plugins)))
-}
-
-/// A warning that the `plugins` of `version` were kept when its runtime changed
-/// from the `from` build to the `to` build, with the commands to replace them.
-/// `install_path` is the install root the user chose with `--path`.
-fn kept_plugins_warning(
-    version: &semver::Version,
-    from: LinuxBuild,
-    to: LinuxBuild,
-    plugins: &[String],
-    install_path: Option<&Path>,
-) -> String {
-    let path = path_argument(install_path);
-    format!(
-        "WasmEdge {version} changed from the {from} build to the {to} build, but its plugins \
-         were kept and may not work with it: {}. Install them again with \
-         `wasmedgeup plugin install <plugin>... --runtime {version}{path}`, or remove them with \
-         `wasmedgeup plugin remove <plugin>... --runtime {version}{path}`.",
-        plugins.join(", ")
-    )
+    Ok(Some(installed))
 }
 
 fn claim_version_directory(
@@ -383,7 +345,6 @@ fn claim_version_directory(
                     .to_string(),
             });
         }
-        write_version_marker(&version_root, version_dir)?;
         return Ok((version_root, None));
     }
 
@@ -578,7 +539,6 @@ fn write_version_marker(version_dir: &Dir, version_dir_display: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::plugin::utils::plugin_filename;
     use cap_std::ambient_authority;
 
     fn open_versions(path: &Path) -> Dir {
@@ -630,18 +590,21 @@ mod tests {
     }
 
     #[test]
-    fn claim_migrates_a_legacy_runtime_directory() {
+    fn legacy_linux_runtime_remains_unmodified() {
         let parent = tempfile::tempdir().unwrap();
         let version_dir = parent.path().join("0.14.1");
         std::fs::create_dir_all(version_dir.join("bin")).unwrap();
         std::fs::write(version_dir.join("bin/wasmedge"), "runtime").unwrap();
         let versions_root = open_versions(parent.path());
-
-        let (version_root, staging) =
+        let (root, staging) =
             claim_version_directory(&versions_root, Path::new("0.14.1"), &version_dir).unwrap();
-
         assert!(staging.is_none());
-        assert!(valid_version_marker(&version_root).unwrap());
+        let v = semver::Version::new(0, 14, 1);
+        assert!(matches!(
+            reinstall_platform(&root, &v, Some(TargetOS::Linux), None),
+            Err(Error::UnknownPlatform { .. })
+        ));
+        assert!(!valid_version_marker(&root).unwrap());
     }
 
     #[test]
@@ -713,87 +676,25 @@ mod tests {
     }
 
     #[test]
-    fn reinstalling_keeps_the_installed_linux_build() {
+    fn reinstall_preserves_exact_platform_and_rejects_switches() {
         let root = tempfile::tempdir().unwrap();
-        let installed = semver::Version::new(0, 17, 2);
-        let version_dir = root.path().join("versions").join("0.17.2");
-        std::fs::create_dir_all(version_dir.join("bin")).unwrap();
-        std::fs::write(version_dir.join("bin").join("wasmedge"), "runtime").unwrap();
-        let os = |host, version: &semver::Version| {
-            default_target_os(host, root.path(), version).unwrap()
-        };
-
-        assert_eq!(os(TargetOS::Ubuntu, &installed), TargetOS::Linux);
-        assert_eq!(
-            os(TargetOS::Ubuntu, &semver::Version::new(0, 18, 1)),
-            TargetOS::Ubuntu
-        );
-        assert_eq!(os(TargetOS::Darwin, &installed), TargetOS::Darwin);
-
-        record_linux_build(&open_versions(&version_dir), LinuxBuild::Ubuntu).unwrap();
-        assert_eq!(os(TargetOS::Linux, &installed), TargetOS::Ubuntu);
-    }
-
-    #[test]
-    fn switching_builds_reports_the_plugins_kept_from_the_other_build() {
-        let root = tempfile::tempdir().unwrap();
-        let version = semver::Version::new(0, 17, 2);
-        let version_dir = root.path().join("versions").join("0.17.2");
-        let kept = |build| plugins_kept_across_builds(root.path(), &version, build).unwrap();
-        assert_eq!(kept(LinuxBuild::Ubuntu), None);
-
-        std::fs::create_dir_all(version_dir.join("bin")).unwrap();
-        std::fs::write(version_dir.join("bin").join("wasmedge"), "runtime").unwrap();
-        assert_eq!(kept(LinuxBuild::Ubuntu), None);
-
-        let plugin = plugin_filename("WasmEdgeProcess");
-        std::fs::create_dir(version_dir.join("plugin")).unwrap();
-        std::fs::write(version_dir.join("plugin").join(&plugin), "").unwrap();
-        assert_eq!(kept(LinuxBuild::Manylinux), None);
-        assert_eq!(
-            kept(LinuxBuild::Ubuntu),
-            Some((LinuxBuild::Manylinux, vec![plugin.clone()]))
-        );
-
-        record_linux_build(&open_versions(&version_dir), LinuxBuild::Ubuntu).unwrap();
-        assert_eq!(kept(LinuxBuild::Ubuntu), None);
-        assert_eq!(
-            kept(LinuxBuild::Manylinux),
-            Some((LinuxBuild::Ubuntu, vec![plugin]))
-        );
-    }
-
-    #[test]
-    fn kept_plugins_warning_names_them_and_the_commands_to_replace_them() {
-        let version = semver::Version::new(0, 17, 2);
-        let plugins = ["libwasmedgePluginWasmEdgeProcess.so".to_string()];
-        let warning = kept_plugins_warning(
-            &version,
-            LinuxBuild::Ubuntu,
-            LinuxBuild::Manylinux,
-            &plugins,
-            Some(Path::new("/opt/wasmedge")),
-        );
-        for expected in [
-            "WasmEdge 0.17.2 changed from the Ubuntu build to the manylinux build",
-            "libwasmedgePluginWasmEdgeProcess.so",
-            "`wasmedgeup plugin install <plugin>... --runtime 0.17.2 --path '/opt/wasmedge'`",
-            "`wasmedgeup plugin remove <plugin>... --runtime 0.17.2 --path '/opt/wasmedge'`",
+        let dir = open_versions(root.path());
+        let v = semver::Version::new(0, 14, 1);
+        let platform = LinuxPlatform::parse("manylinux_2_28_aarch64").unwrap();
+        record_platform(&dir, platform).unwrap();
+        let select = |os, arch| reinstall_platform(&dir, &v, os, arch);
+        assert_eq!(select(None, None).unwrap(), Some(platform));
+        assert_eq!(select(Some(TargetOS::Linux), None).unwrap(), Some(platform));
+        for (os, arch) in [
+            (Some(TargetOS::Ubuntu), None),
+            (Some(TargetOS::Windows), None),
+            (None, Some(TargetArch::X86_64)),
         ] {
-            assert!(warning.contains(expected), "{expected:?} in {warning}");
+            assert!(matches!(
+                select(os, arch),
+                Err(Error::PlatformConflict { .. })
+            ));
         }
-
-        let warning = kept_plugins_warning(
-            &version,
-            LinuxBuild::Manylinux,
-            LinuxBuild::Ubuntu,
-            &plugins,
-            None,
-        );
-        assert!(
-            warning.contains("`wasmedgeup plugin install <plugin>... --runtime 0.17.2`"),
-            "{warning}"
-        );
     }
 
     #[cfg(unix)]

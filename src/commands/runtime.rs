@@ -11,7 +11,7 @@ use crate::{
     constants::{LINUX_BUILD_MARKER, VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT},
     fs::{cap_version_has_runtime, open_cap_dir_nofollow, open_dir_nofollow},
     prelude::*,
-    target::LinuxBuild,
+    target::linux::LinuxPlatform,
 };
 
 pub(crate) fn open_install_root(path: &Path) -> Result<Option<Dir>> {
@@ -182,31 +182,8 @@ pub(crate) fn cap_file_matches(dir: &Dir, name: &str, expected: &str) -> std::io
     Ok(content == expected.as_bytes())
 }
 
-fn linux_build_record(build: LinuxBuild) -> &'static str {
-    match build {
-        LinuxBuild::Manylinux => "manylinux\n",
-        LinuxBuild::Ubuntu => "ubuntu\n",
-    }
-}
-
-/// The Linux build recorded by `install`, if any.
-fn recorded_linux_build(version_root: &Dir) -> std::io::Result<Option<LinuxBuild>> {
-    for build in [LinuxBuild::Manylinux, LinuxBuild::Ubuntu] {
-        if cap_file_matches(version_root, LINUX_BUILD_MARKER, linux_build_record(build))? {
-            return Ok(Some(build));
-        }
-    }
-    Ok(None)
-}
-
-/// The Linux build the runtime in `version_root` was installed from. Runtimes
-/// installed before the build was recorded came from the manylinux build.
-pub(crate) fn runtime_linux_build(version_root: &Dir) -> std::io::Result<LinuxBuild> {
-    Ok(recorded_linux_build(version_root)?.unwrap_or(LinuxBuild::Manylinux))
-}
-
-/// The directory of `version` as installed by wasmedgeup under `install_path`,
-/// or `None` when it is not installed there.
+/// Open the managed version, including a partial installation with a marker.
+/// An absent directory is distinct from an installed runtime of unknown origin.
 pub(crate) fn installed_version_root(
     install_path: &Path,
     version: &Version,
@@ -217,27 +194,70 @@ pub(crate) fn installed_version_root(
     let Some(versions_root) = open_versions_root(&install_root, install_path)? else {
         return Ok(None);
     };
-    open_usable_managed_version_dir(&versions_root, version)
+    open_managed_version_dir(&versions_root, Path::new(&version.to_string()))
 }
 
-/// The Linux build of `version` as installed by wasmedgeup under `install_path`,
-/// or `None` when it is not installed there.
-pub(crate) fn installed_linux_build(
-    install_path: &Path,
-    version: &Version,
-) -> Result<Option<LinuxBuild>> {
-    let Some(version_root) = installed_version_root(install_path, version)? else {
-        return Ok(None);
+pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<LinuxPlatform>> {
+    match root.symlink_metadata(LINUX_BUILD_MARKER) {
+        Ok(meta) if !meta.is_file() || meta.len() > 64 => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        _ => {}
+    }
+    let mut options = OpenOptions::new();
+    options.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_primitives::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = match root.open_with(LINUX_BUILD_MARKER, &options) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    Ok(Some(runtime_linux_build(&version_root)?))
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    file.take(64).read_to_end(&mut buf)?;
+    Ok(std::str::from_utf8(&buf)
+        .ok()
+        .and_then(|s| s.strip_suffix('\n'))
+        .and_then(LinuxPlatform::parse))
 }
 
-/// Record the Linux build a runtime was installed from, replacing any earlier record.
-pub(crate) fn record_linux_build(version_root: &Dir, build: LinuxBuild) -> std::io::Result<()> {
-    let mut file = cap_tempfile::TempFile::new(version_root)?;
-    file.write_all(linux_build_record(build).as_bytes())?;
-    file.as_file_mut().sync_data()?;
-    file.replace(LINUX_BUILD_MARKER)
+pub(crate) fn require_platform(root: &Dir, version: &Version) -> Result<LinuxPlatform> {
+    recorded_platform(root)?.ok_or_else(|| Error::UnknownPlatform {
+        version: version.to_string(),
+    })
+}
+
+/// Only written inside an unpublished staging directory. A reinstall never changes it.
+pub(crate) fn record_platform(root: &Dir, platform: LinuxPlatform) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        ._cap_fs_ext_follow(FollowSymlinks::No);
+    let mut file = root.open_with(LINUX_BUILD_MARKER, &options)?;
+    writeln!(file, "{}", platform.key())?;
+    file.sync_data()
+}
+
+/// Lock the pinned Linux directory itself, including across staging renames.
+/// A separate open description makes concurrent calls in this process contend
+/// too, without creating a lock file in an existing installation.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_version(root: &Dir) -> Result<std::fs::File> {
+    let file = root.open(".")?.into_std();
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::Error::other(
+            "Another operation is modifying this WasmEdge version. Retry when it finishes.",
+        ),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -290,69 +310,56 @@ mod tests {
     }
 
     #[test]
-    fn linux_build_record_is_read_back_and_replaced() {
+    fn platform_record_is_exact_and_immutable() {
         let root = tempfile::tempdir().unwrap();
-        let version_root = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
-        assert_eq!(recorded_linux_build(&version_root).unwrap(), None);
-
-        record_linux_build(&version_root, LinuxBuild::Ubuntu).unwrap();
-        assert_eq!(
-            recorded_linux_build(&version_root).unwrap(),
-            Some(LinuxBuild::Ubuntu)
-        );
-
-        record_linux_build(&version_root, LinuxBuild::Manylinux).unwrap();
-        assert_eq!(
-            recorded_linux_build(&version_root).unwrap(),
-            Some(LinuxBuild::Manylinux)
-        );
-    }
-
-    #[test]
-    fn unrecognized_linux_build_record_is_ignored() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(LINUX_BUILD_MARKER), "debian\n").unwrap();
-        let version_root = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
-        assert_eq!(recorded_linux_build(&version_root).unwrap(), None);
-    }
-
-    #[test]
-    fn installed_linux_build_reads_the_runtime_under_the_install_root() {
-        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
         let version = Version::new(0, 17, 2);
-        assert_eq!(installed_linux_build(root.path(), &version).unwrap(), None);
-
-        let versions = root.path().join("versions");
-        create_runtime(&versions, "0.17.2");
-        assert_eq!(
-            installed_linux_build(root.path(), &version).unwrap(),
-            Some(LinuxBuild::Manylinux)
+        assert!(matches!(
+            require_platform(&dir, &version),
+            Err(Error::UnknownPlatform { .. })
+        ));
+        let platform = LinuxPlatform::parse("ubuntu20.04_aarch64").unwrap();
+        record_platform(&dir, platform).unwrap();
+        assert_eq!(require_platform(&dir, &version).unwrap(), platform);
+        assert!(
+            record_platform(&dir, LinuxPlatform::parse("manylinux_2_28_x86_64").unwrap()).is_err()
         );
-        assert_eq!(
-            installed_linux_build(root.path(), &Version::new(0, 18, 1)).unwrap(),
-            None
-        );
-
-        let version_root =
-            Dir::open_ambient_dir(versions.join("0.17.2"), ambient_authority()).unwrap();
-        record_linux_build(&version_root, LinuxBuild::Ubuntu).unwrap();
-        assert_eq!(
-            installed_linux_build(root.path(), &version).unwrap(),
-            Some(LinuxBuild::Ubuntu)
-        );
+        assert_eq!(require_platform(&dir, &version).unwrap(), platform);
+        for invalid in [
+            "ubuntu\n",
+            "manylinux\n",
+            "ubuntu20.04_aarch64\nextra",
+            "../outside\n",
+        ] {
+            dir.write(LINUX_BUILD_MARKER, invalid).unwrap();
+            assert!(matches!(
+                require_platform(&dir, &version),
+                Err(Error::UnknownPlatform { .. })
+            ));
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn installed_linux_build_reports_an_unusable_install_root() {
+    fn platform_record_cannot_be_supplied_by_a_symlink() {
         let root = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("versions")).unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        dir.write("external", "ubuntu20.04_x86_64\n").unwrap();
+        std::os::unix::fs::symlink("external", root.path().join(LINUX_BUILD_MARKER)).unwrap();
+        assert_eq!(recorded_platform(&dir).unwrap(), None);
+    }
 
-        assert!(matches!(
-            installed_linux_build(root.path(), &Version::new(0, 17, 2)),
-            Err(Error::InvalidPath { .. })
-        ));
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mutations_lock_one_version_until_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        dir.create_dir("other").unwrap();
+        let lock = lock_version(&dir).unwrap();
+        assert!(lock_version(&dir).is_err());
+        assert!(lock_version(&dir.open_dir("other").unwrap()).is_ok());
+        drop(lock);
+        assert!(lock_version(&dir).is_ok());
     }
 
     #[test]

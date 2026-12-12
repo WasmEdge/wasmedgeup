@@ -301,6 +301,8 @@ async fn remove_managed_version_staging_directories(versions_dir: &Dir) -> Resul
 }
 
 async fn remove_version_dir(version_dir: Dir) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _lock = super::runtime::lock_version(&version_dir)?;
     tokio::task::spawn_blocking(move || version_dir.remove_open_dir_all())
         .await
         .map_err(join_err_to_io_error)??;
@@ -321,7 +323,7 @@ fn retarget_removed_version_links(
         let replace = managed_link
             .is_some_and(|link| switch_current_version || link.version == *removed_version);
 
-        if !replace && !(switch_current_version && managed_link.is_none()) {
+        if !(replace || switch_current_version && managed_link.is_none()) {
             tracing::debug!(path = %display_path.display(), "Preserving unmanaged install-root entry");
             return Ok(());
         }
