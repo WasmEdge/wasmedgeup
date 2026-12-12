@@ -13,7 +13,7 @@ use crate::{
     cli::{CommandContext, CommandExecutor},
     commands::{
         resolve_normalized_install_path,
-        runtime::{installed_version_root, record_platform, recorded_platform},
+        runtime::{installed_version_root, record_platform, recorded_platform, RecordedPlatform},
     },
     constants::{
         VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT, VERSION_STAGING_MARKER,
@@ -21,7 +21,7 @@ use crate::{
     },
     prelude::*,
     shell_utils,
-    target::{linux::LinuxPlatform, TargetArch, TargetOS},
+    target::{TargetArch, TargetOS},
 };
 
 fn default_tmpdir() -> PathBuf {
@@ -123,14 +123,27 @@ impl CommandExecutor for InstallArgs {
             Some(root) => reinstall_platform(root, &version, self.os, self.arch)?,
             None => None,
         };
-        validate_runtime_target(&version, &self.os.unwrap_or_default(), &self.arch.unwrap_or_default())?;
-        let asset = match installed {
-            Some(platform) => Asset::linux(&version, platform),
-            None => {
-                ctx.client
-                    .runtime_asset(&version, self.os, self.arch.unwrap_or_default())
-                    .await?
+        let (os, arch) = match installed {
+            Some(platform) => {
+                let (os, arch) = platform.target();
+                (Some(os), arch)
             }
+            None => (self.os, self.arch.unwrap_or_default()),
+        };
+        validate_runtime_target(&version, &os.unwrap_or_default(), &arch)?;
+        let asset = match installed {
+            Some(RecordedPlatform::Linux(build)) => Asset::linux(&version, build),
+            _ => ctx.client.runtime_asset(&version, os, arch).await?,
+        };
+        let platform = match (asset.linux_platform, os) {
+            (Some(build), _) => Some(RecordedPlatform::Linux(build)),
+            (_, Some(TargetOS::Darwin)) if cfg!(target_os = "linux") => {
+                Some(RecordedPlatform::Darwin(arch))
+            }
+            (_, Some(TargetOS::Windows)) if cfg!(target_os = "linux") => {
+                Some(RecordedPlatform::Windows)
+            }
+            _ => installed,
         };
         let checksum = if self.no_verify {
             tracing::warn!("Skipping checksum retrieval and verification due to --no-verify flag");
@@ -250,7 +263,7 @@ impl CommandExecutor for InstallArgs {
         let _lock = super::runtime::lock_version(&version_root)?;
         if staged_version.is_none() {
             let current = reinstall_platform(&version_root, &version, self.os, self.arch)?;
-            if current != asset.linux_platform {
+            if current != platform {
                 return Err(Error::InvalidPath {
                     path: version_dir.display().to_string(),
                     reason: "the installed platform changed during download".into(),
@@ -260,7 +273,7 @@ impl CommandExecutor for InstallArgs {
         }
 
         crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir).await?;
-        if let (Some(_), Some(platform)) = (&staged_version, asset.linux_platform) {
+        if let (Some(_), Some(platform)) = (&staged_version, platform) {
             record_platform(&version_root, platform)?;
         }
         // Keep the exact directory copied above pinned through publication and
@@ -310,14 +323,14 @@ impl CommandExecutor for InstallArgs {
     }
 }
 
-/// An installed Linux platform is immutable, even if no plugins are present.
+/// A recorded platform is immutable, even if no plugins are present.
 /// Omitted flags preserve both the archive family and the target architecture.
 fn reinstall_platform(
     root: &Dir,
     version: &semver::Version,
     os: Option<TargetOS>,
     arch: Option<TargetArch>,
-) -> Result<Option<LinuxPlatform>> {
+) -> Result<Option<RecordedPlatform>> {
     let Some(installed) = recorded_platform(root)? else {
         if cfg!(target_os = "linux") || matches!(os, Some(TargetOS::Linux | TargetOS::Ubuntu)) {
             return Err(Error::UnknownPlatform {
@@ -326,9 +339,8 @@ fn reinstall_platform(
         }
         return Ok(None);
     };
-    if os.is_some_and(|os| os != installed.os())
-        || arch.is_some_and(|arch| arch != installed.arch())
-    {
+    let (installed_os, installed_arch) = installed.target();
+    if os.is_some_and(|os| os != installed_os) || arch.is_some_and(|arch| arch != installed_arch) {
         return Err(Error::PlatformConflict {
             version: version.to_string(),
             platform: installed.key().into(),
@@ -720,11 +732,44 @@ mod tests {
     }
 
     #[test]
+    fn foreign_targets_are_distinct_from_legacy_linux_installs() {
+        let version = semver::Version::new(0, 18, 1);
+        for platform in [
+            RecordedPlatform::Darwin(TargetArch::Aarch64),
+            RecordedPlatform::Darwin(TargetArch::X86_64),
+            RecordedPlatform::Windows,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = open_versions(root.path());
+            record_platform(&dir, platform).unwrap();
+            let (os, arch) = platform.target();
+            assert_eq!(
+                reinstall_platform(&dir, &version, Some(os), Some(arch)).unwrap(),
+                Some(platform)
+            );
+            assert_eq!(
+                reinstall_platform(&dir, &version, None, None).unwrap(),
+                Some(platform)
+            );
+            assert!(matches!(
+                reinstall_platform(&dir, &version, Some(TargetOS::Linux), None),
+                Err(Error::PlatformConflict { .. })
+            ));
+            assert!(matches!(
+                crate::commands::runtime::require_platform(&dir, &version),
+                Err(Error::UnsupportedPlatform { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn reinstall_preserves_exact_platform_and_rejects_switches() {
         let root = tempfile::tempdir().unwrap();
         let dir = open_versions(root.path());
         let v = semver::Version::new(0, 14, 1);
-        let platform = LinuxPlatform::parse("manylinux_2_28_aarch64").unwrap();
+        let platform = RecordedPlatform::Linux(
+            crate::target::linux::LinuxPlatform::parse("manylinux_2_28_aarch64").unwrap(),
+        );
         record_platform(&dir, platform).unwrap();
         let select = |os, arch| reinstall_platform(&dir, &v, os, arch);
         assert_eq!(select(None, None).unwrap(), Some(platform));

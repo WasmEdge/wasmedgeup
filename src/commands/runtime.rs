@@ -11,7 +11,7 @@ use crate::{
     constants::{LINUX_BUILD_MARKER, VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT},
     fs::{cap_version_has_runtime, open_cap_dir_nofollow, open_dir_nofollow},
     prelude::*,
-    target::linux::LinuxPlatform,
+    target::{linux::LinuxPlatform, TargetArch, TargetOS},
 };
 
 pub(crate) fn open_install_root(path: &Path) -> Result<Option<Dir>> {
@@ -197,7 +197,44 @@ pub(crate) fn installed_version_root(
     open_managed_version_dir(&versions_root, Path::new(&version.to_string()))
 }
 
-pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<LinuxPlatform>> {
+/// Linux hosts can install foreign archives too. Keep their target distinct
+/// from both a Linux build and a legacy installation with no recorded target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordedPlatform {
+    Linux(LinuxPlatform),
+    Darwin(TargetArch),
+    Windows,
+}
+
+impl RecordedPlatform {
+    fn parse(key: &str) -> Option<Self> {
+        match key {
+            "darwin_arm64" => Some(Self::Darwin(TargetArch::Aarch64)),
+            "darwin_x86_64" => Some(Self::Darwin(TargetArch::X86_64)),
+            "windows_x86_64" => Some(Self::Windows),
+            _ => LinuxPlatform::parse(key).map(Self::Linux),
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Linux(platform) => platform.key(),
+            Self::Darwin(TargetArch::Aarch64) => "darwin_arm64",
+            Self::Darwin(TargetArch::X86_64) => "darwin_x86_64",
+            Self::Windows => "windows_x86_64",
+        }
+    }
+
+    pub(crate) fn target(self) -> (TargetOS, TargetArch) {
+        match self {
+            Self::Linux(platform) => (platform.os(), platform.arch()),
+            Self::Darwin(arch) => (TargetOS::Darwin, arch),
+            Self::Windows => (TargetOS::Windows, TargetArch::X86_64),
+        }
+    }
+}
+
+pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<RecordedPlatform>> {
     match root.symlink_metadata(LINUX_BUILD_MARKER) {
         Ok(meta) if !meta.is_file() || meta.len() > 64 => return Ok(None),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -224,17 +261,24 @@ pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<LinuxPlatf
     Ok(std::str::from_utf8(&buf)
         .ok()
         .and_then(|s| s.strip_suffix('\n'))
-        .and_then(LinuxPlatform::parse))
+        .and_then(RecordedPlatform::parse))
 }
 
 pub(crate) fn require_platform(root: &Dir, version: &Version) -> Result<LinuxPlatform> {
-    recorded_platform(root)?.ok_or_else(|| Error::UnknownPlatform {
-        version: version.to_string(),
-    })
+    match recorded_platform(root)? {
+        Some(RecordedPlatform::Linux(platform)) => Ok(platform),
+        Some(other) => Err(Error::UnsupportedPlatform {
+            os: other.key().into(),
+            arch: format!("{:?}", other.target().1),
+        }),
+        None => Err(Error::UnknownPlatform {
+            version: version.to_string(),
+        }),
+    }
 }
 
 /// Only written inside an unpublished staging directory. A reinstall never changes it.
-pub(crate) fn record_platform(root: &Dir, platform: LinuxPlatform) -> std::io::Result<()> {
+pub(crate) fn record_platform(root: &Dir, platform: RecordedPlatform) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options
         .write(true)
@@ -319,11 +363,13 @@ mod tests {
             Err(Error::UnknownPlatform { .. })
         ));
         let platform = LinuxPlatform::parse("ubuntu20.04_aarch64").unwrap();
-        record_platform(&dir, platform).unwrap();
+        record_platform(&dir, RecordedPlatform::Linux(platform)).unwrap();
         assert_eq!(require_platform(&dir, &version).unwrap(), platform);
-        assert!(
-            record_platform(&dir, LinuxPlatform::parse("manylinux_2_28_x86_64").unwrap()).is_err()
-        );
+        assert!(record_platform(
+            &dir,
+            RecordedPlatform::Linux(LinuxPlatform::parse("manylinux_2_28_x86_64").unwrap())
+        )
+        .is_err());
         assert_eq!(require_platform(&dir, &version).unwrap(), platform);
         for invalid in [
             "ubuntu\n",

@@ -34,6 +34,7 @@ fn legacy_runtime_can_be_listed_and_removed_but_never_guessed() {
         &["plugin", "list", "--runtime", "0.14.1"],
         &["plugin", "install", "wasi_crypto", "--no-verify"],
         &["install", "0.14.1", "--os", "ubuntu"],
+        &["install", "0.14.1", "--os", "darwin"],
     ] {
         assert!(run(home, args, false).contains("no valid platform record"));
     }
