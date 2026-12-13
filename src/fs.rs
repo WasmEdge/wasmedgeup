@@ -635,77 +635,41 @@ pub async fn copy_tree(from_dir: &Path, to_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copy one regular file into an already-open destination directory without
+/// returning to an ambient destination path.
+pub(crate) fn copy_file_to_cap_dir(
+    source_path: &Path,
+    destination_dir: &Dir,
+    name: &std::ffi::OsStr,
+    target_display: &Path,
+) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(source_path).map_err(|source| Error::Io {
+        action: "inspect plugin source file".to_string(),
+        path: source_path.display().to_string(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(Error::InvalidPath {
+            path: source_path.display().to_string(),
+            reason: "plugin source must be a regular file, not a symlink or directory".to_string(),
+        });
+    }
+    copy_file_entry_to_cap_dir(
+        source_path,
+        &metadata,
+        destination_dir,
+        name,
+        target_display,
+    )
+}
+
 /// Copy an extracted runtime into an already-open destination directory.
 ///
 /// All destination traversal is relative to `to_dir`, and every intermediate
 /// directory is opened without following symlinks. Keeping this handle alive
 /// prevents a concurrent rename of the user-supplied install path from
 /// redirecting installer writes outside the directory that was validated.
-pub(crate) async fn copy_tree_to_cap_dir(
-    from_dir: &Path,
-    to_dir: &Dir,
-    to_dir_display: &Path,
-) -> Result<()> {
-    let from_dir = from_dir.to_path_buf();
-    let to_dir = to_dir.try_clone()?;
-    let to_dir_display = to_dir_display.to_path_buf();
-    let destination_error_path = to_dir_display.display().to_string();
-
-    tokio::task::spawn_blocking(move || {
-        copy_tree_to_cap_dir_blocking(&from_dir, &to_dir, &to_dir_display)
-    })
-    .await
-    .map_err(|join_error| Error::Io {
-        action: "copy extracted runtime".to_string(),
-        path: destination_error_path,
-        source: crate::error::join_err_to_io_error(join_error),
-    })?
-}
-
-/// Copy one regular file into an already-open destination directory without
-/// returning to an ambient destination path.
-pub(crate) async fn copy_file_to_cap_dir(
-    source_path: &Path,
-    destination_dir: &Dir,
-    name: &std::ffi::OsStr,
-    target_display: &Path,
-) -> Result<()> {
-    let source_path = source_path.to_path_buf();
-    let destination_dir = destination_dir.try_clone()?;
-    let name = name.to_os_string();
-    let target_display = target_display.to_path_buf();
-    let error_path = target_display.display().to_string();
-
-    tokio::task::spawn_blocking(move || {
-        let metadata = std::fs::symlink_metadata(&source_path).map_err(|source| Error::Io {
-            action: "inspect plugin source file".to_string(),
-            path: source_path.display().to_string(),
-            source,
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(Error::InvalidPath {
-                path: source_path.display().to_string(),
-                reason: "plugin source must be a regular file, not a symlink or directory"
-                    .to_string(),
-            });
-        }
-        copy_file_entry_to_cap_dir(
-            &source_path,
-            &metadata,
-            &destination_dir,
-            &name,
-            &target_display,
-        )
-    })
-    .await
-    .map_err(|join_error| Error::Io {
-        action: "copy plugin file".to_string(),
-        path: error_path,
-        source: crate::error::join_err_to_io_error(join_error),
-    })?
-}
-
-fn copy_tree_to_cap_dir_blocking(
+pub(crate) fn copy_tree_to_cap_dir(
     from_dir: &Path,
     to_dir: &Dir,
     to_dir_display: &Path,
@@ -1292,6 +1256,9 @@ pub async fn create_version_symlinks(base_dir: &Path, version: &str) -> Result<(
         path: normalized_base_dir.display().to_string(),
         source,
     })?;
+    #[cfg(target_os = "linux")]
+    let _root_lock =
+        crate::commands::runtime::lock_install_root(&install_root, &normalized_base_dir)?;
     let version_path = PathBuf::from("versions").join(version);
     let version_root =
         open_cap_dir_nofollow(&install_root, &version_path).map_err(|source| Error::Io {
@@ -1302,6 +1269,8 @@ pub async fn create_version_symlinks(base_dir: &Path, version: &str) -> Result<(
                 .to_string(),
             source,
         })?;
+    #[cfg(target_os = "linux")]
+    let _version_lock = crate::commands::runtime::lock_directory(&version_root)?;
     if !cap_version_has_runtime(&version_root)? {
         return Err(Error::VersionNotFound {
             version: version.to_string(),
@@ -1648,8 +1617,8 @@ mod tests {
         assert!(!cap_version_has_runtime(&version_root).unwrap());
     }
 
-    #[tokio::test]
-    async fn capability_copy_rejects_a_symlinked_destination_parent() {
+    #[test]
+    fn capability_copy_rejects_a_symlinked_destination_parent() {
         let source = tempdir().unwrap();
         std::fs::create_dir(source.path().join("bin")).unwrap();
         std::fs::write(source.path().join("bin/wasmedge"), "runtime").unwrap();
@@ -1660,8 +1629,7 @@ mod tests {
         let destination_root =
             Dir::open_ambient_dir(destination.path(), ambient_authority()).unwrap();
 
-        let result =
-            copy_tree_to_cap_dir(source.path(), &destination_root, destination.path()).await;
+        let result = copy_tree_to_cap_dir(source.path(), &destination_root, destination.path());
 
         assert!(result.is_err());
         assert!(

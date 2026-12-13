@@ -39,12 +39,44 @@ wasmedgeup should have the following commands:
   - Default: `/tmp`
 - `-o`, `--os`
   - Description: Overwrite the OS detection. If omitted, `wasmedgeup` auto-detects.
-  - Usage: `--os Darwin`
-  - Possible values: `Linux`, `Darwin` (macOS), `Windows`, or distro-specific like `Ubuntu`.
+  - Usage: `--os darwin`
+  - Possible values: `linux`, `darwin` (macOS), `windows`, `ubuntu`.
 - `-a`, `--arch`
   - Description: Overwrite the ARCH detection. If omitted, `wasmedgeup` auto-detects.
   - Usage: `--arch aarch64`
   - Possible values: `x86_64`, `arm64`, `aarch64` (where `arm64` is synonymous with `aarch64`).
+
+###### Linux release selection
+
+For a fresh install, wasmedgeup picks the first published full runtime archive
+in the following order for the target architecture. The
+[release inventory](src/target/linux-releases.txt) groups the exact tags in
+[the release matrix](https://github.com/WasmEdge/wasmedgeup/issues/423).
+Other tags use the files published on GitHub. If the metadata API returns 403
+or 429, the installer checks the release download URLs in the same order.
+This also applies to prereleases.
+
+| Target | Build preference |
+| --- | --- |
+| Ubuntu 20.04+ on x86_64 | `ubuntu20.04`, `manylinux2014`, `manylinux_2_28` |
+| Ubuntu 20.04+ on ARM64 | `manylinux2014`, `manylinux_2_28`, `ubuntu20.04` |
+| Other Linux or explicit `--os linux` | `manylinux2014`, `manylinux_2_28` |
+| Explicit `--os ubuntu` | `ubuntu20.04` |
+
+A version keeps its full platform key, including the architecture, in
+`versions/<version>/.wasmedgeup-platform`. This includes cross-target installs
+on Linux, such as `--os darwin --arch aarch64`. Reinstalling preserves this key.
+To change builds or architectures, choose a new `--path` or remove the version
+and install it again. Removing a version also removes its plugins.
+
+Linux installations without a valid key appear as `legacy installation` in
+`wasmedgeup list`. They can still be used or removed. Choose a fresh install
+for plugin listing, plugin installation, or reinstallation.
+
+Runtime and plugin installs require a matching entry in the release's
+`SHA256SUM` by default. Some older releases lack checksums. Only use
+`--no-verify` if you accept the risk of skipping integrity verification.
+The flag leaves platform and version checks in place.
 
 ##### Command `List`
 
@@ -128,15 +160,15 @@ $ wasmedgeup install latest
 ... installing 0.15.0
 
 # Install a specific version
-$ wasmedgeup install 0.13.5-rc.1
-... installing 0.13.5-rc.1
+$ wasmedgeup install 0.13.5
+... installing 0.13.5
 
 # Override OS and ARCH
-$ wasmedgeup install 0.15.0 -p /usr/local -t /tmp -o Darwin -a aarch64
+$ wasmedgeup install 0.15.0 -p /usr/local -t /tmp -o darwin -a aarch64
 ... installing 0.15.0 with the following config: (Darwin, aarch64) to /usr/local via /tmp
 
 # Ubuntu + x86_64
-$ wasmedgeup install latest --path /usr/local --tmpdir /tmp --os Ubuntu --arch x86_64
+$ wasmedgeup install latest --path /usr/local --tmpdir /tmp --os ubuntu --arch x86_64
 ... installing latest(0.15.0) with the following config: (Ubuntu, x86_64) to /usr/local via /tmp
 ```
 
@@ -152,15 +184,15 @@ Just as with the runtime installation, `wasmedgeup` should manage plugins in a u
 
 ##### Command `install`
 
-1. `install package`: Install the given plugin, e.g. `wasi-nn-ggml`
-2. `install package_1 package_2 ...`: Install multiple given plugins, split by space
-3. `install package@version`: Install the given plugin with specific version
+Use `wasmedgeup plugin install <name>...` for the latest installed runtime
+under `--path` (default `$HOME/.wasmedge`). Select a particular installed version
+with `--runtime`. Every explicit `name@version` must match that runtime.
+The installer checks all requested versions before downloading any plugins.
 
-- Steps:
-  1. Checks the currently installed WasmEdge runtime version (e.g., `0.15.0`).
-  2. Retrieves the plugin manifest JSON from links, described below.
-  3. Resolves the best matching plugin binaries for the user’s OS, ARCH, and runtime version.
-  4. Downloads, verifies, and installs them into the WasmEdge plugin directory (e.g., `$HOME/.wasmedge/plugins`).
+Linux plugins must have the exact platform key recorded for the runtime.
+For example, a `manylinux2014_aarch64` installation requires plugin archives
+with that same suffix. The installer writes the shared libraries
+under `versions/<version>/plugin`.
 
 ##### Command `remove`
 
@@ -172,7 +204,26 @@ Just remove the installed plugins.
 
 ##### Command `list`
 
-Show all avaliable plugins. We will provide several manifests for it.
+On Linux, `plugin list` uses the same installation and platform as
+`plugin install`. Use `--runtime` with an uninstalled version to preview the
+default platform.
+
+On all platforms, `plugin list` marks a published plugin as
+`unverified (requires --no-verify)` if the release lacks `SHA256SUM` or a
+valid checksum for that exact archive. Use `--name` to filter by plugin
+name or `--all` to include names published only for other platforms.
+A published archive can still require additional host libraries.
+
+```sh
+wasmedgeup install 0.14.1 --path "$HOME/wasmedge-old"
+wasmedgeup plugin list --path "$HOME/wasmedge-old"
+wasmedgeup plugin install wasi_crypto@0.14.1 --path "$HOME/wasmedge-old"
+```
+
+#### Proposed plugin manifests
+
+The following examples describe a possible future scheme for independently versioned plugins.
+
 Assuming there are two repositories called `wasmedge/cpp_plugins` and `wasmedge/rust_plugins`.
 Both of them provide a branch or tag called `latest`. So the installer can always retrieve the list via the following two links:
 
@@ -249,7 +300,7 @@ So the installer can access these assets via composing the link:
 1. `https://github.com/WasmEdge/cpp_plugins/releases/download/wasi-nn-ggml-0.15.0-0.1.18`
 2. `https://github.com/WasmEdge/rust_plugins/releases/download/wasi-xxx-0.14.1-0.6.4`
 
-#### Examples for plugins
+##### Examples for the proposed manifest format
 
 ```bash
 # List plugins, assuming installed wasmedge 0.15.0, os is Darwin, and arch is aarch64

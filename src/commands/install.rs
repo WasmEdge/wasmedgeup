@@ -6,12 +6,17 @@ use std::{
 use cap_primitives::fs::FollowSymlinks;
 use cap_std::fs::{Dir, OpenOptions};
 use clap::Parser;
-use tokio::fs;
 
 use crate::{
     api::{Asset, WasmEdgeApiClient},
     cli::{CommandContext, CommandExecutor},
-    commands::resolve_normalized_install_path,
+    commands::{
+        resolve_normalized_install_path,
+        runtime::{
+            installed_version_root, mutate_installation, record_platform, recorded_platform,
+            verify_version_directory, RecordedPlatform,
+        },
+    },
     constants::{
         VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT, VERSION_STAGING_MARKER,
         VERSION_STAGING_MARKER_CONTENT,
@@ -44,13 +49,14 @@ pub struct InstallArgs {
 
     /// Set the target OS for the WasmEdge runtime
     ///
-    /// `wasmedgeup` will detect the OS of your host system by default.
+    /// Defaults to the host OS. Ubuntu ARM64 prefers manylinux. An explicit
+    /// Linux or Ubuntu target requires that build. Reinstalls keep their platform.
     #[arg(short, long)]
     pub os: Option<TargetOS>,
 
     /// Set the target architecture for the WasmEdge runtime
     ///
-    /// `wasmedgeup` will detect the architecture of your host system by default.
+    /// Defaults to the recorded Linux architecture or the host architecture.
     #[arg(short, long)]
     pub arch: Option<TargetArch>,
 
@@ -91,13 +97,40 @@ impl CommandExecutor for InstallArgs {
             )?;
         tracing::debug!(%version, "Resolved version for installation");
 
-        let os = self.os.get_or_insert_default();
-        let arch = self.arch.get_or_insert_default();
-        tracing::debug!(?os, ?arch, "Host OS and architecture detected");
-
-        let asset = Asset::new(&version, os, arch);
         let target_dir = resolve_normalized_install_path(self.path.take())?;
         shell_utils::validate_shell_configuration_path(&target_dir)?;
+        let existing = installed_version_root(&target_dir, &version)?;
+        let installed = match &existing {
+            Some(root) => reinstall_platform(root, &version, self.os, self.arch)?,
+            None => None,
+        };
+        let (os, arch) = match installed {
+            Some(platform) => {
+                let (os, arch) = platform.target();
+                (Some(os), arch)
+            }
+            None => (self.os, self.arch.unwrap_or_default()),
+        };
+        let asset = match installed {
+            Some(RecordedPlatform::Linux(build)) => Asset::linux(&version, build),
+            _ => ctx.client.runtime_asset(&version, os, arch).await?,
+        };
+        let platform = match (asset.linux_platform, os) {
+            (Some(build), _) => Some(RecordedPlatform::Linux(build)),
+            (_, Some(TargetOS::Darwin)) if cfg!(target_os = "linux") => {
+                Some(RecordedPlatform::Darwin(arch))
+            }
+            (_, Some(TargetOS::Windows)) if cfg!(target_os = "linux") => {
+                Some(RecordedPlatform::Windows)
+            }
+            _ => installed,
+        };
+        let checksum = if self.no_verify {
+            tracing::warn!("Skipping checksum retrieval and verification due to --no-verify flag");
+            None
+        } else {
+            Some(ctx.client.get_release_checksum(&version, &asset).await?)
+        };
 
         // Stage this installation in an isolated temporary workspace with a
         // randomized name (see `create_temp_workspace`) for isolation between
@@ -105,7 +138,7 @@ impl CommandExecutor for InstallArgs {
         // The source path for copying is either:
         //   - <workspace>/ (for archives with root-level files)
         //   - <workspace>/WasmEdge-<version>-<os>/ (for nested archives)
-        let tmpbase = self.tmpdir.unwrap_or_else(default_tmpdir);
+        let tmpbase = self.tmpdir.take().unwrap_or_else(default_tmpdir);
         let workspace = crate::fs::create_temp_workspace(&tmpbase, &asset.install_name)
             .inspect_err(
                 |e| tracing::error!(error = %e.to_string(), "Failed to create temporary workspace"),
@@ -120,18 +153,7 @@ impl CommandExecutor for InstallArgs {
             .inspect_err(|e| tracing::error!(error = %e.to_string(), "Failed to download asset"))?
             .into_file();
 
-        if self.no_verify {
-            tracing::warn!("Skipping checksum retrieval and verification due to --no-verify flag");
-        } else {
-            let expected_checksum = ctx
-                .client
-                .get_release_checksum(&version, &asset)
-                .await
-                .inspect_err(
-                    |e| tracing::error!(error = %e.to_string(), "Failed to get checksum"),
-                )?;
-            tracing::debug!(%expected_checksum, "Got release checksum");
-
+        if let Some(expected_checksum) = checksum {
             WasmEdgeApiClient::verify_file_checksum(&mut file, &expected_checksum)
                 .await
                 .inspect_err(
@@ -166,6 +188,23 @@ impl CommandExecutor for InstallArgs {
                 });
             }
         };
+        mutate_installation(install_root, target_dir, move |root, path| {
+            self.publish_runtime(root, path, workspace, version, platform)
+        })
+        .await
+    }
+}
+
+impl InstallArgs {
+    fn publish_runtime(
+        self,
+        install_root: Dir,
+        target_dir: PathBuf,
+        workspace: tempfile::TempDir,
+        version: semver::Version,
+        platform: Option<RecordedPlatform>,
+    ) -> Result<()> {
+        let tmpdir = workspace.path().to_path_buf();
         if !crate::fs::can_write_to_cap_directory(&install_root) {
             tracing::debug!(path = %target_dir.display(), "Cannot write to target directory");
             return Err(crate::commands::insufficient_permissions(
@@ -176,12 +215,12 @@ impl CommandExecutor for InstallArgs {
         }
         tracing::debug!(target_dir = %target_dir.display(), "Verified target directory");
 
-        let mut read_dir = fs::read_dir(&tmpdir).await?;
+        let mut read_dir = std::fs::read_dir(&tmpdir)?;
         let mut source_dir = tmpdir.clone();
 
-        if let Some(entry) = read_dir.next_entry().await? {
+        if let Some(entry) = read_dir.next().transpose()? {
             let file_name = entry.file_name().into_string().unwrap_or_default();
-            if file_name.starts_with("WasmEdge-") && entry.file_type().await?.is_dir() {
+            if file_name.starts_with("WasmEdge-") && entry.file_type()?.is_dir() {
                 source_dir = entry.path();
             } else if !matches!(file_name.as_str(), "bin" | "lib64" | "include" | "lib") {
                 tracing::debug!(found_file = %file_name, "Unexpected file found in archive");
@@ -210,10 +249,30 @@ impl CommandExecutor for InstallArgs {
         let version_dir = versions_dir.join(&version_name);
         let (version_root, staged_version) =
             claim_version_directory(&versions_root, Path::new(&version_name), &version_dir)?;
-        tracing::debug!(version_dir = %version_dir.display(), "Claimed version directory");
+        // A different process may have installed this version during download.
+        // Check the pinned directory again while holding the same lock as plugins.
+        #[cfg(target_os = "linux")]
+        let _staging_lock = staged_version
+            .as_ref()
+            .map(|stage| super::runtime::lock_directory(stage))
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        let _lock = super::runtime::lock_directory(&version_root)?;
+        if staged_version.is_none() {
+            let current = reinstall_platform(&version_root, &version, self.os, self.arch)?;
+            if current != platform {
+                return Err(Error::InvalidPath {
+                    path: version_dir.display().to_string(),
+                    reason: "the installed platform changed during download".into(),
+                });
+            }
+            write_version_marker(&version_root, &version_dir)?;
+        }
 
-        tracing::debug!(source_dir = %source_dir.display(), "Start copying files to version directory");
-        crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir).await?;
+        crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir)?;
+        if let (Some(_), Some(platform)) = (&staged_version, platform) {
+            record_platform(&version_root, platform)?;
+        }
         // Keep the exact directory copied above pinned through publication and
         // activation. On Windows the staging handle itself performs the
         // handle-relative rename; Unix keeps the open directory across rename.
@@ -238,7 +297,7 @@ impl CommandExecutor for InstallArgs {
         }
 
         tracing::debug!("Creating version symlinks");
-        open_version_directory_for_activation(
+        verify_version_directory(
             &versions_root,
             Path::new(&version_name),
             &version_dir,
@@ -257,9 +316,34 @@ impl CommandExecutor for InstallArgs {
             "Installed WasmEdge {version}\nInstall root: {}",
             target_dir.display()
         );
-
         Ok(())
     }
+}
+
+/// A recorded platform is immutable, even if no plugins are present.
+/// Omitted flags preserve both the archive family and the target architecture.
+fn reinstall_platform(
+    root: &Dir,
+    version: &semver::Version,
+    os: Option<TargetOS>,
+    arch: Option<TargetArch>,
+) -> Result<Option<RecordedPlatform>> {
+    let Some(installed) = recorded_platform(root)? else {
+        if cfg!(target_os = "linux") || matches!(os, Some(TargetOS::Linux | TargetOS::Ubuntu)) {
+            return Err(Error::UnknownPlatform {
+                version: version.to_string(),
+            });
+        }
+        return Ok(None);
+    };
+    let (installed_os, installed_arch) = installed.target();
+    if os.is_some_and(|os| os != installed_os) || arch.is_some_and(|arch| arch != installed_arch) {
+        return Err(Error::PlatformConflict {
+            version: version.to_string(),
+            platform: installed.key().into(),
+        });
+    }
+    Ok(Some(installed))
 }
 
 fn claim_version_directory(
@@ -292,7 +376,6 @@ fn claim_version_directory(
                     .to_string(),
             });
         }
-        write_version_marker(&version_root, version_dir)?;
         return Ok((version_root, None));
     }
 
@@ -346,43 +429,6 @@ fn publish_version_directory(
         tracing::warn!(%error, "Failed to remove empty version staging directory");
     }
     Ok(pinned_version_root)
-}
-
-fn open_version_directory_for_activation(
-    versions_root: &Dir,
-    version_name: &Path,
-    version_dir: &Path,
-    pinned_version_root: &Dir,
-) -> Result<()> {
-    #[cfg(windows)]
-    let activation_handle = same_file::Handle::from_file(
-        crate::fs::open_cap_dir_identity_nofollow(versions_root, version_name).map_err(
-            |error| Error::InvalidPath {
-                path: version_dir.display().to_string(),
-                reason: format!("the version path changed before activation: {error}"),
-            },
-        )?,
-    )?;
-    #[cfg(not(windows))]
-    let activation_handle = {
-        let activation_root = crate::fs::open_cap_dir_nofollow(versions_root, version_name)
-            .map_err(|error| Error::InvalidPath {
-                path: version_dir.display().to_string(),
-                reason: format!("the version path changed before activation: {error}"),
-            })?;
-        same_file::Handle::from_file(activation_root.into_std_file())?
-    };
-
-    let pinned_handle =
-        same_file::Handle::from_file(pinned_version_root.try_clone()?.into_std_file())?;
-    if pinned_handle != activation_handle {
-        return Err(Error::InvalidPath {
-            path: version_dir.display().to_string(),
-            reason: "the version directory was replaced before activation".to_string(),
-        });
-    }
-
-    Ok(())
 }
 
 fn write_version_staging_marker(staging: &Dir) -> Result<()> {
@@ -523,7 +569,7 @@ mod tests {
             &version_dir,
         )
         .unwrap();
-        open_version_directory_for_activation(
+        verify_version_directory(
             &versions_root,
             Path::new("0.14.1"),
             &version_dir,
@@ -538,18 +584,21 @@ mod tests {
     }
 
     #[test]
-    fn claim_migrates_a_legacy_runtime_directory() {
+    fn legacy_linux_runtime_remains_unmodified() {
         let parent = tempfile::tempdir().unwrap();
         let version_dir = parent.path().join("0.14.1");
         std::fs::create_dir_all(version_dir.join("bin")).unwrap();
         std::fs::write(version_dir.join("bin/wasmedge"), "runtime").unwrap();
         let versions_root = open_versions(parent.path());
-
-        let (version_root, staging) =
+        let (root, staging) =
             claim_version_directory(&versions_root, Path::new("0.14.1"), &version_dir).unwrap();
-
         assert!(staging.is_none());
-        assert!(valid_version_marker(&version_root).unwrap());
+        let v = semver::Version::new(0, 14, 1);
+        assert!(matches!(
+            reinstall_platform(&root, &v, Some(TargetOS::Linux), None),
+            Err(Error::UnknownPlatform { .. })
+        ));
+        assert!(!valid_version_marker(&root).unwrap());
     }
 
     #[test]
@@ -581,7 +630,7 @@ mod tests {
             claim_version_directory(&versions_root, Path::new("0.14.1"), &version_dir).unwrap();
 
         assert!(staging.is_none());
-        open_version_directory_for_activation(
+        verify_version_directory(
             &versions_root,
             Path::new("0.14.1"),
             &version_dir,
@@ -606,7 +655,7 @@ mod tests {
         std::fs::create_dir(&version_dir).unwrap();
         std::fs::write(version_dir.join("attacker-runtime"), "replacement").unwrap();
 
-        let result = open_version_directory_for_activation(
+        let result = verify_version_directory(
             &versions_root,
             Path::new("0.14.1"),
             &version_dir,
@@ -618,6 +667,61 @@ mod tests {
             std::fs::read_to_string(version_dir.join("attacker-runtime")).unwrap(),
             "replacement"
         );
+    }
+
+    #[test]
+    fn foreign_targets_are_distinct_from_legacy_linux_installs() {
+        let version = semver::Version::new(0, 18, 1);
+        for platform in [
+            RecordedPlatform::Darwin(TargetArch::Aarch64),
+            RecordedPlatform::Darwin(TargetArch::X86_64),
+            RecordedPlatform::Windows,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = open_versions(root.path());
+            record_platform(&dir, platform).unwrap();
+            let (os, arch) = platform.target();
+            assert_eq!(
+                reinstall_platform(&dir, &version, Some(os), Some(arch)).unwrap(),
+                Some(platform)
+            );
+            assert_eq!(
+                reinstall_platform(&dir, &version, None, None).unwrap(),
+                Some(platform)
+            );
+            assert!(matches!(
+                reinstall_platform(&dir, &version, Some(TargetOS::Linux), None),
+                Err(Error::PlatformConflict { .. })
+            ));
+            assert!(matches!(
+                crate::commands::runtime::require_platform(&dir, &version),
+                Err(Error::UnsupportedPlatform { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn reinstall_preserves_exact_platform_and_rejects_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = open_versions(root.path());
+        let v = semver::Version::new(0, 14, 1);
+        let platform = RecordedPlatform::Linux(
+            crate::target::linux::LinuxPlatform::parse("manylinux_2_28_aarch64").unwrap(),
+        );
+        record_platform(&dir, platform).unwrap();
+        let select = |os, arch| reinstall_platform(&dir, &v, os, arch);
+        assert_eq!(select(None, None).unwrap(), Some(platform));
+        assert_eq!(select(Some(TargetOS::Linux), None).unwrap(), Some(platform));
+        for (os, arch) in [
+            (Some(TargetOS::Ubuntu), None),
+            (Some(TargetOS::Windows), None),
+            (None, Some(TargetArch::X86_64)),
+        ] {
+            assert!(matches!(
+                select(os, arch),
+                Err(Error::PlatformConflict { .. })
+            ));
+        }
     }
 
     #[cfg(unix)]

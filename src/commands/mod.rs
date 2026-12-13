@@ -35,6 +35,19 @@ pub(crate) fn resolve_normalized_install_path(path: Option<PathBuf>) -> Result<P
     Ok(normalize_absolute_path(&resolve_install_path(path)?)?)
 }
 
+/// ` --path '<install_path>'` for a command suggested to the user, quoted for
+/// POSIX shells, or empty when the user did not choose the install root.
+pub(crate) fn path_argument(install_path: Option<&Path>) -> String {
+    install_path
+        .map(|path| {
+            format!(
+                " --path '{}'",
+                path.display().to_string().replace('\'', r"'\''")
+            )
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn normalize_absolute_path(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let root = absolute

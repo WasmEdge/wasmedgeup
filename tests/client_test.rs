@@ -3,9 +3,9 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::NamedTempFile;
 use wasmedgeup::{
-    api::{latest_installed_version, Asset, WasmEdgeApiClient},
-    commands::install::InstallArgs,
+    api::{latest_installed_version, WasmEdgeApiClient},
     error::Error,
+    target::TargetArch,
 };
 
 #[tokio::test]
@@ -83,17 +83,10 @@ fn test_latest_installed_version_prerelease() {
 async fn test_get_release_checksum() {
     let client = WasmEdgeApiClient::default();
     let version = client.latest_release().await.unwrap();
-    let mut args = InstallArgs {
-        version: "latest".to_string(),
-        path: None,
-        tmpdir: None,
-        os: None,
-        arch: None,
-        no_verify: false,
-    };
-    let os = args.os.get_or_insert_default();
-    let arch = args.arch.get_or_insert_default();
-    let asset = Asset::new(&version, os, arch);
+    let asset = client
+        .runtime_asset(&version, None, TargetArch::default())
+        .await
+        .unwrap();
 
     let result = client.get_release_checksum(&version, &asset).await;
     assert!(result.is_ok(), "Failed to get checksum: {result:?}");
