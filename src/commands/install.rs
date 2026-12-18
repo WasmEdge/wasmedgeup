@@ -61,6 +61,27 @@ pub struct InstallArgs {
     pub no_verify: bool,
 }
 
+fn validate_runtime_target(
+    version: &semver::Version,
+    os: &TargetOS,
+    arch: &TargetArch,
+) -> Result<()> {
+    // WasmEdge/WasmEdge#5811: only these prereleases shipped Intel Mac packages
+    // at or beyond the 0.18.2 release line.
+    if matches!((os, arch), (TargetOS::Darwin, TargetArch::X86_64))
+        && (version.major, version.minor, version.patch) >= (0, 18, 2)
+        && !matches!(
+            version.to_string().as_str(),
+            "0.18.2-rc.1" | "0.18.2-rc.2" | "0.19.0-alpha.1"
+        )
+    {
+        return Err(Error::UnsupportedIntelMacRelease {
+            version: version.to_string(),
+        });
+    }
+    Ok(())
+}
+
 impl CommandExecutor for InstallArgs {
     /// Executes the installation process by resolving the version, downloading the asset,
     /// unpacking it, and copying the extracted files to the target directory.
@@ -95,6 +116,7 @@ impl CommandExecutor for InstallArgs {
         let arch = self.arch.get_or_insert_default();
         tracing::debug!(?os, ?arch, "Host OS and architecture detected");
 
+        validate_runtime_target(&version, os, arch)?;
         let asset = Asset::new(&version, os, arch);
         let target_dir = resolve_normalized_install_path(self.path.take())?;
         shell_utils::validate_shell_configuration_path(&target_dir)?;
@@ -488,6 +510,28 @@ fn write_version_marker(version_dir: &Dir, version_dir_display: &Path) -> Result
 mod tests {
     use super::*;
     use cap_std::ambient_authority;
+
+    #[test]
+    fn intel_macos_release_cutoff() {
+        let check = |v: &str, os, arch| {
+            validate_runtime_target(&semver::Version::parse(v).unwrap(), &os, &arch)
+        };
+        for v in ["0.18.1", "0.18.2-rc.1", "0.18.2-rc.2", "0.19.0-alpha.1"] {
+            check(v, TargetOS::Darwin, TargetArch::X86_64).unwrap();
+        }
+        for v in ["0.18.2-rc.3", "0.18.2", "0.18.3", "0.19.0-alpha.2", "1.0.0"] {
+            let message = check(v, TargetOS::Darwin, TargetArch::X86_64)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains(v)
+                    && message.contains("0.18.2-rc.2")
+                    && message.contains("0.19.0-alpha.1")
+            );
+            check(v, TargetOS::Darwin, TargetArch::Aarch64).unwrap();
+            check(v, TargetOS::Linux, TargetArch::X86_64).unwrap();
+        }
+    }
 
     fn open_versions(path: &Path) -> Dir {
         Dir::open_ambient_dir(path, ambient_authority()).unwrap()
