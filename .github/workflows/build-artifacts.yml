@@ -51,6 +51,8 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           target: ${{ matrix.target }}
+          # sccache's dependency scan exceeds the Windows command-line limit (OS error 206).
+          cache: ${{ runner.os != 'Windows' }}
 
       - name: Run native tests
         if: inputs.run_tests && matrix.native_test
