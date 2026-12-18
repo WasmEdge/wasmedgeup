@@ -738,16 +738,10 @@ fn copy_entry_to_cap_dir(
     to_dir: &Dir,
     to_dir_display: &Path,
 ) -> Result<()> {
-    let metadata = entry.metadata().map_err(|walk_error| {
-        let message = walk_error.to_string();
-        let source = walk_error
-            .into_io_error()
-            .unwrap_or_else(|| io::Error::other(message));
-        Error::Io {
-            action: "read entry metadata".to_string(),
-            path: entry.path().display().to_string(),
-            source,
-        }
+    let metadata = std::fs::symlink_metadata(entry.path()).map_err(|source| Error::Io {
+        action: "read entry metadata".to_string(),
+        path: entry.path().display().to_string(),
+        source,
     })?;
     let relative = mapped_install_path(entry.path(), from_dir)?;
     if relative.as_os_str().is_empty() {
@@ -1600,6 +1594,23 @@ fn remove_quarantined_symlink(dir: &Dir, name: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn copy_tree_preserves_executable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        let binary = source.path().join("wasmedge");
+        std::fs::write(&binary, b"runtime").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o751)).unwrap();
+        let root = Dir::open_ambient_dir(destination.path(), ambient_authority()).unwrap();
+
+        copy_tree_to_cap_dir_blocking(source.path(), &root, destination.path()).unwrap();
+
+        let copied = std::fs::metadata(destination.path().join("wasmedge")).unwrap();
+        assert_eq!(copied.permissions().mode() & 0o777, 0o751);
+    }
 
     #[test]
     fn create_directory_walk_rejects_parent_symlink_without_writing_through_it() {
