@@ -397,7 +397,7 @@ fn rename_noreplace_handle(
     // operation atomic no-replace semantics. NtSetInformationFile accepts the
     // destination name relative to RootDirectory without reconstructing a path.
     let status = unsafe {
-        (*rename_info).Anonymous.ReplaceIfExists = false;
+        (*rename_info).Anonymous.ReplaceIfExists = 0;
         (*rename_info).RootDirectory = to_dir.as_raw_handle();
         (*rename_info).FileNameLength = file_name_bytes;
         std::ptr::copy_nonoverlapping(
