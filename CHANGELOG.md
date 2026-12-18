@@ -1,3 +1,9 @@
+## 0.2.7 (2026-12-18)
+
+### Fixes
+
+- reject unavailable WasmEdge releases on Intel Macs (#432)
+
 ## 0.2.6 (2026-11-09)
 
 ### Fixes
