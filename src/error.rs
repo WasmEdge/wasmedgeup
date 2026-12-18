@@ -78,6 +78,11 @@ pub enum Error {
     UnsupportedPlatform { os: String, arch: String },
 
     #[snafu(display(
+        "WasmEdge {version} has no macOS x86_64 package. The last releases for Intel Macs were 0.18.2-rc.2 and 0.19.0-alpha.1. For a stable release, run `wasmedgeup install 0.18.1`."
+    ))]
+    UnsupportedIntelMacRelease { version: String },
+
+    #[snafu(display(
         "WasmEdge runtime not found on PATH; please install WasmEdge or ensure PATH is set"
     ))]
     RuntimeNotFound,
