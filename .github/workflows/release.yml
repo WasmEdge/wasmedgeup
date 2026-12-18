@@ -6,112 +6,16 @@ on:
     branches: [master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-artifacts:
-    if: (github.head_ref == 'release' && github.event.pull_request.merged == true) || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-    env:
-      package_name: wasmedgeup
-
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.target }}
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup rust toolchain
-        uses: ./.github/actions/setup-rust
-        with:
-          target: ${{ matrix.target }}
-
-      - name: Install musl-tools (x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get install -y musl-tools
-
-      - name: Setup cross-compilation toolchain
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        uses: taiki-e/setup-cross-toolchain-action@badc3f6f9c8610857f621ec458a1507c54bf4484 # v1
-        with:
-          target: ${{ matrix.target }}
-
-      - name: Install GNU build toolchain
-        if: endsWith(matrix.target, '-linux-gnu')
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zigbuild"
-          "$RUNNER_TEMP/zigbuild/bin/pip" install --require-hashes --only-binary=:all: --no-deps \
-            -r .github/zigbuild-requirements.txt
-          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
-
-      - name: Build GNU artifact
-        if: endsWith(matrix.target, '-linux-gnu')
-        run: cargo zigbuild --release --target ${{ matrix.target }}.2.28
-
-      - name: Check GNU glibc requirement
-        if: endsWith(matrix.target, '-linux-gnu')
-        shell: bash
-        run: |
-          max_glibc=$(readelf --version-info target/${{ matrix.target }}/release/${{ env.package_name }} |
-            grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sort -Vu | tail -n 1)
-          echo "Highest required glibc version: $max_glibc"
-          test "$(printf '%s\n' GLIBC_2.28 "$max_glibc" | sort -V | tail -n 1)" = GLIBC_2.28
-
-      - name: Build
-        if: "!endsWith(matrix.target, '-linux-gnu')"
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Set archive name (non-windows)
-        id: archive
-        run: >
-          echo "archive_name=${{ env.package_name }}-${{ matrix.target }}" >> "$GITHUB_ENV"
-
-      - name: Set archive name (windows)
-        if: "${{ matrix.os == 'windows-latest' }}"
-        shell: pwsh
-        run: >
-          echo "archive_name=${{ env.package_name }}-${{ matrix.target }}"
-           | Out-File -FilePath $Env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Create Archive Folder
-        run: mkdir ${{ env.archive_name }}
-
-      - name: Copy Unix Artifact
-        if: "${{ matrix.os != 'windows-latest' }}"
-        run: cp target/${{ matrix.target }}/release/${{ env.package_name }} ${{ env.archive_name }}
-
-      - name: Copy Windows Artifact
-        if: ${{ matrix.os == 'windows-latest' }}
-        run: cp target/${{ matrix.target }}/release/${{ env.package_name }}.exe ${{ env.archive_name }}
-
-      - name: Create Tar Archive
-        run: tar -czf ${{ env.archive_name }}.tgz ${{ env.archive_name }}
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.target }}
-          path: ${{ env.archive_name }}.tgz
-          if-no-files-found: error
+    if: >-
+      (github.head_ref == 'release' && github.event.pull_request.merged == true &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/build-artifacts.yml
 
   release:
     needs: [build-artifacts]
