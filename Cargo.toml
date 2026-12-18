@@ -23,7 +23,7 @@ tokio = { version = "1.52.3", features = ["fs", "macros", "rt-multi-thread"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 url = "2.5.8"
-walkdir = "2.5.0"
+walkdir = "3.1.1"
 sha2 = "0.11"
 hex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
@@ -45,7 +45,7 @@ zip = { version = "9.1.2", default-features = false, features = ["deflate-flate2
 winreg = "0.56"
 nvml-wrapper = "0.13.0"
 wmi = { version = "0.18.4", default-features = false }
-windows-sys = { version = "0.61.2", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { version = "0.101.0", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies.opencl3]
