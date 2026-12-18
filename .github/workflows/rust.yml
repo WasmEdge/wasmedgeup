@@ -22,6 +22,7 @@ permissions:
 
 jobs:
   fmt:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     name: Check formatting
     steps:
@@ -41,6 +42,7 @@ jobs:
         run: cargo fmt --all --check
 
   clippy:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     name: Clippy
     steps:
@@ -55,43 +57,18 @@ jobs:
         uses: ./.github/actions/setup-rust
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-  msrv:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    name: MSRV check
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
+  build-artifacts:
+    if: github.event_name != 'push'
+    uses: ./.github/workflows/build-artifacts.yml
+    with:
+      run_tests: true
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Read rust-version from Cargo.toml
-        id: msrv
-        shell: bash
-        run: echo "version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].rust_version')" >> "$GITHUB_OUTPUT"
-
-      - name: Setup rust toolchain
-        uses: ./.github/actions/setup-rust
-        with:
-          toolchain: ${{ steps.msrv.outputs.version }}
-
-      - name: Check with MSRV toolchain
-        run: cargo check --locked --all-targets
-
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        toolchain: [stable, beta]
-    name: Test
-    runs-on: ${{ matrix.os }}
+  master-test:
+    if: github.event_name == 'push'
+    name: Test merged changes
+    runs-on: ubuntu-latest
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -102,49 +79,5 @@ jobs:
 
       - name: Setup rust toolchain
         uses: ./.github/actions/setup-rust
-        with:
-          toolchain: ${{ matrix.toolchain }}
 
-      - name: Build test
-        run: cargo test --profile=dev
-
-  cross-build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
-    name: Cross build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup rust toolchain
-        uses: ./.github/actions/setup-rust
-        with:
-          target: ${{ matrix.target }}
-
-      - name: Install musl-tools (x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get install -y musl-tools
-
-      - name: Setup cross-compilation toolchain
-        if: matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl'
-        uses: taiki-e/setup-cross-toolchain-action@badc3f6f9c8610857f621ec458a1507c54bf4484 # v1
-        with:
-          target: ${{ matrix.target }}
-
-      - name: Build check
-        run: cargo check --target ${{ matrix.target }}
+      - run: cargo test --locked
