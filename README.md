@@ -36,6 +36,9 @@ Linux GNU builds require glibc 2.28 or newer; musl builds are static.
 | `aarch64-apple-darwin` | macOS | Apple Silicon |
 | `x86_64-pc-windows-msvc` | Windows | x86_64 |
 
+**Intel Macs:** `wasmedgeup` still runs on Intel Macs, but [WasmEdge stopped publishing macOS x86_64 packages](https://github.com/WasmEdge/WasmEdge/pull/5811).
+Run `wasmedgeup install 0.18.1` for the last stable release. The only later builds available are `0.18.2-rc.1`, `0.18.2-rc.2`, and `0.19.0-alpha.1`.
+
 ```sh
 # Example for Linux x86_64
 curl -LO https://github.com/WasmEdge/wasmedgeup/releases/latest/download/wasmedgeup-x86_64-unknown-linux-gnu.tgz
