@@ -1,3 +1,17 @@
+## 0.3.0 (2026-12-20)
+
+### Breaking Changes
+
+- Linux installs without a valid platform record need
+a fresh install for plugin listing, plugin installation or reinstallation.
+Changing builds or architectures requires a new path or explicit removal.
+Use WasmEdgeApiClient::runtime_asset in place of Asset::new.
+
+### Fixes
+
+- reject unavailable WasmEdge releases on Intel Macs (#432)
+- require Linux plugins to match the installed runtime build (#422)
+
 ## 0.2.6 (2026-11-09)
 
 ### Fixes
