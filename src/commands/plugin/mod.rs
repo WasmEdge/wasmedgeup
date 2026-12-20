@@ -6,6 +6,8 @@ pub mod version;
 
 use crate::cli::{CommandContext, CommandExecutor};
 use crate::prelude::*;
+use crate::system::OsSpec;
+use crate::target::TargetOS;
 use clap::{Parser, Subcommand};
 use install::PluginInstallArgs;
 use list::PluginListArgs;
@@ -34,5 +36,83 @@ impl CommandExecutor for PluginCli {
             PluginCommands::List(args) => args.execute(ctx).await,
             PluginCommands::Remove(args) => args.execute(ctx).await,
         }
+    }
+}
+
+/// A managed runtime's platform always takes precedence over host detection.
+/// Linux installations without a record cannot safely be paired with plugins.
+fn installed_platform(
+    root: &cap_std::fs::Dir,
+    version: &semver::Version,
+    os: &OsSpec,
+) -> Result<String> {
+    use super::runtime::{recorded_platform, require_platform};
+    use crate::system::plugins::{linux_plugin_platform_key, plugin_platform_key};
+    if matches!(os.os_type, TargetOS::Linux | TargetOS::Ubuntu) {
+        return linux_plugin_platform_key(os, require_platform(root, version)?);
+    }
+    let Some(platform) = recorded_platform(root)? else {
+        return plugin_platform_key(os, version);
+    };
+    let (target_os, arch) = platform.target();
+    if target_os != os.os_type {
+        return Err(Error::UnsupportedPlatform {
+            os: platform.key().into(),
+            arch: format!("{arch:?}"),
+        });
+    }
+    // Keep the host's Darwin version while matching the runtime's architecture.
+    plugin_platform_key(&OsSpec { arch, ..os.clone() }, version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::runtime::{record_platform, RecordedPlatform};
+    use crate::system::{LibcKind, LibcSpec};
+    use crate::target::TargetArch;
+
+    #[test]
+    fn cross_installs_use_the_recorded_architecture_only_on_the_target_os() {
+        let version = semver::Version::new(0, 18, 1);
+        let mut host = OsSpec {
+            os_type: TargetOS::Darwin,
+            arch: TargetArch::Aarch64,
+            distro: None,
+            version: None,
+            kernel: None,
+            libc: LibcSpec {
+                kind: LibcKind::Unknown,
+                version: None,
+            },
+        };
+        let key = |platform, os: &OsSpec| {
+            let root = cap_tempfile::tempdir(cap_std::ambient_authority()).unwrap();
+            if let Some(platform) = platform {
+                record_platform(&root, platform).unwrap();
+            }
+            installed_platform(&root, &version, os)
+        };
+        let mac_arm = Some(RecordedPlatform::Darwin(TargetArch::Aarch64));
+        let mac_x86 = Some(RecordedPlatform::Darwin(TargetArch::X86_64));
+        let windows = Some(RecordedPlatform::Windows);
+
+        assert_eq!(key(None, &host).unwrap(), "darwin_arm64");
+        assert_eq!(key(mac_arm, &host).unwrap(), "darwin_arm64");
+        assert_eq!(key(mac_x86, &host).unwrap(), "darwin_x86_64");
+        host.version = Some("23.4.0".into());
+        assert_eq!(key(mac_x86, &host).unwrap(), "darwin_23-x86_64");
+        assert!(matches!(
+            key(windows, &host),
+            Err(Error::UnsupportedPlatform { .. })
+        ));
+
+        host.os_type = TargetOS::Windows;
+        host.version = None;
+        assert_eq!(key(windows, &host).unwrap(), "windows_x86_64");
+        assert!(matches!(
+            key(mac_x86, &host),
+            Err(Error::UnsupportedPlatform { .. })
+        ));
     }
 }

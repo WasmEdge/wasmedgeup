@@ -97,11 +97,39 @@ pub enum Error {
     ))]
     NoPublishedReleasesFound,
 
+    #[snafu(display("No runtime archive for WasmEdge {version} on {os} {arch}"))]
+    RuntimeNotPublished {
+        version: String,
+        os: String,
+        arch: String,
+    },
+
+    #[snafu(display("WasmEdge {version} has no valid platform record. Use a new --path or explicitly remove and reinstall this version."))]
+    UnknownPlatform { version: String },
+
+    #[snafu(display("WasmEdge {version} is installed for {platform}. Use a new --path or explicitly remove this version before changing its platform."))]
+    PlatformConflict { version: String, platform: String },
+
+    #[snafu(display("Plugin '{plugin}' {version} must match runtime {runtime}"))]
+    PluginVersionMismatch {
+        plugin: String,
+        version: String,
+        runtime: String,
+    },
+
     #[snafu(display("No plugins specified for installation"))]
     NoPluginsSpecified,
 
     #[snafu(display("No plugin shared object was installed for '{plugin}' {version}: the archive contained no usable shared object, or every copy failed"))]
     PluginNotInstalled { plugin: String, version: String },
+
+    #[snafu(display("Plugin '{plugin}' {version} is not published for {platform}{hint}"))]
+    PluginNotPublished {
+        plugin: String,
+        version: String,
+        platform: String,
+        hint: String,
+    },
 
     #[cfg(windows)]
     #[snafu(display("Error: Cannot create symbolic links.\n\nTo enable symlink creation on Windows:\n  1. Run as Administrator, or\n  2. Enable Developer Mode:\n     - Open Windows Settings\n     - Update & Security > For developers\n     - Enable 'Developer Mode'\n"))]

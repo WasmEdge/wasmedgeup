@@ -68,6 +68,8 @@ impl CommandExecutor for PluginRemoveArgs {
         };
         let (runtime_version, version_root) =
             select_runtime_version(&versions_root, self.runtime.as_deref())?;
+        #[cfg(target_os = "linux")]
+        let _lock = crate::commands::runtime::lock_directory(&version_root)?;
         let plugin_dir = target_dir
             .join("versions")
             .join(runtime_version.to_string())

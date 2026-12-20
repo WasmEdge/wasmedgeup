@@ -2,7 +2,7 @@ use std::{
     fmt::Write,
     io::{Read, Seek},
     path::Path,
-    sync::{Mutex, OnceLock, PoisonError},
+    sync::{Mutex, PoisonError},
 };
 
 use crate::{
@@ -13,14 +13,14 @@ use crate::{
     },
     http::HttpClientConfig,
     prelude::*,
-    target::{TargetArch, TargetOS},
+    target::{linux::LinuxPlatform, TargetArch, TargetOS},
 };
 pub mod releases;
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 pub use releases::ReleasesFilter;
 
 use reqwest::{Client, Response};
-use semver::{Comparator, Prerelease, Version, VersionReq};
+use semver::Version;
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 use tempfile::NamedTempFile;
@@ -44,6 +44,11 @@ pub struct WasmEdgeApiClient {
 /// a new TCP + TLS handshake each time, while keeping the cache bounded; a
 /// different configuration simply replaces it.
 static HTTP_CLIENT: Mutex<Option<((u64, u64), Client)>> = Mutex::new(None);
+
+enum Probe {
+    Checksum,
+    Archive,
+}
 
 /// Maximum response body accepted by the release publication GET fallback.
 const MAX_PUBLICATION_PROBE_BODY_BYTES: u64 = 1024 * 1024;
@@ -151,6 +156,10 @@ impl WasmEdgeApiClient {
     /// HEAD first; retry as GET when HEAD is rejected or fails at transport.
     /// 404/410 means the file is not published. Other GET errors propagate.
     async fn is_release_published(client: &Client, url: Url) -> Result<bool> {
+        Self::probe(client, url, Probe::Checksum).await
+    }
+
+    async fn probe(client: &Client, url: Url, kind: Probe) -> Result<bool> {
         match client.head(url.clone()).send().await {
             Ok(head) if is_missing_status(head.status()) => return Ok(false),
             Ok(head) if head.status().is_success() => return Ok(true),
@@ -166,7 +175,12 @@ impl WasmEdgeApiClient {
             ),
         }
 
-        let get = client.get(url).send().await.context(RequestSnafu {
+        let mut request = client.get(url);
+        if matches!(kind, Probe::Archive) {
+            // The real download verifies the archive. A probe needs only its status.
+            request = request.header(reqwest::header::RANGE, "bytes=0-0");
+        }
+        let get = request.send().await.context(RequestSnafu {
             resource: "release publication check",
         })?;
         if is_missing_status(get.status()) {
@@ -175,7 +189,9 @@ impl WasmEdgeApiClient {
         let get = get.error_for_status().context(RequestSnafu {
             resource: "release publication check",
         })?;
-        Self::consume_publication_probe_body(get).await?;
+        if matches!(kind, Probe::Checksum) {
+            Self::consume_publication_probe_body(get).await?;
+        }
         Ok(true)
     }
 
@@ -246,9 +262,17 @@ impl WasmEdgeApiClient {
         tracing::debug!(%url, "Starting download for asset");
 
         let client = self.http_client()?;
-        let response = client.get(url).send().await.context(RequestSnafu {
-            resource: "asset download",
-        })?;
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .context(RequestSnafu {
+                resource: "asset download",
+            })?
+            .error_for_status()
+            .context(RequestSnafu {
+                resource: "asset download",
+            })?;
 
         let named = NamedTempFile::new_in(tmpdir)?;
         let mut async_file = OpenOptions::new().write(true).open(named.path()).await?;
@@ -266,67 +290,37 @@ impl WasmEdgeApiClient {
     /// release tag that lists hashes for both runtime archives and plugin
     /// archives, so the same lookup serves both installer paths.
     pub async fn get_archive_checksum(&self, tag: &str, archive_name: &str) -> Result<String> {
-        let url = Self::checksum_url(tag);
-
-        tracing::debug!(%url, CHECKSUM_FILE_NAME, "Trying checksum file");
-
-        let client = self.http_client()?;
-        let response = client.get(url).send().await.context(RequestSnafu {
-            resource: "checksums",
-        })?;
-
-        // 404/410 means the SHA256SUM file genuinely doesn't exist for this
-        // tag — surface ChecksumNotFound so callers can react. Other non-2xx
-        // statuses (403 rate-limit, 5xx outage) are operational errors and
-        // propagate via Error::Request so the user sees the actual status
-        // instead of a misleading "checksum not found".
-        if is_missing_status(response.status()) {
-            tracing::debug!(
-                status = %response.status(),
-                file = CHECKSUM_FILE_NAME,
-                "Checksum file not found"
-            );
-            return Err(Error::ChecksumNotFound {
-                version: tag.to_string(),
-                asset: archive_name.to_string(),
-            });
-        }
-        let response = response.error_for_status().context(RequestSnafu {
-            resource: "checksums",
-        })?;
-
-        let content = response.text().await.context(RequestSnafu {
-            resource: "checksums",
-        })?;
-
-        tracing::debug!(
-            lines = content.lines().count(),
-            file = CHECKSUM_FILE_NAME,
-            "Got checksum file content"
-        );
-
-        for line in content.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() == 2 && parts[1] == archive_name {
-                tracing::debug!(
-                    checksum = parts[0],
-                    archive = archive_name,
-                    "checksum match"
-                );
-                return Ok(parts[0].to_string());
-            }
-        }
-
-        tracing::error!(tag, archive = archive_name, "No checksum entry for archive");
-
-        Err(Error::ChecksumNotFound {
-            version: tag.to_string(),
-            asset: archive_name.to_string(),
-        })
+        self.release_checksums(tag).await?.get(archive_name)
     }
 
-    /// Fetch the SHA256 checksum for a runtime release asset.
-    ///
+    pub(crate) async fn release_checksums(&self, tag: &str) -> Result<Checksums> {
+        let response = self
+            .http_client()?
+            .get(Self::checksum_url(tag))
+            .send()
+            .await
+            .context(RequestSnafu {
+                resource: "checksums",
+            })?;
+        if is_missing_status(response.status()) {
+            return Err(Error::ChecksumNotFound {
+                version: tag.to_owned(),
+                asset: CHECKSUM_FILE_NAME.into(),
+            });
+        }
+        let content = response
+            .error_for_status()
+            .context(RequestSnafu {
+                resource: "checksums",
+            })?
+            .text()
+            .await
+            .context(RequestSnafu {
+                resource: "checksums",
+            })?;
+        Ok(Checksums::new(tag, content))
+    }
+
     /// Thin wrapper over [`get_archive_checksum`] for callers that already
     /// hold an [`Asset`] value (runtime installer path).
     pub async fn get_release_checksum(&self, version: &Version, asset: &Asset) -> Result<String> {
@@ -401,41 +395,91 @@ impl WasmEdgeApiClient {
     /// found" the same way. Other non-2xx statuses (403 rate-limit, 5xx
     /// outage, etc.) and JSON parse failures are surfaced as typed errors.
     pub async fn github_release_assets(&self, tag: &str) -> Result<Vec<PluginAssetInfo>> {
+        let files = self.github_release_files(tag).await?;
+        Ok(plugin_assets(&files, tag))
+    }
+
+    pub(crate) async fn github_release_files(&self, tag: &str) -> Result<Vec<String>> {
         let url = format!("{WASMEDGE_GH_RELEASE_TAG_API}/{tag}");
         let client = self.http_client()?;
         let resp = client.get(&url).send().await.context(RequestSnafu {
-            resource: "plugin release metadata",
+            resource: "release metadata",
         })?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             tracing::debug!(tag, "release metadata 404 — tag has no published assets");
             return Ok(Vec::new());
         }
         let resp = resp.error_for_status().context(RequestSnafu {
-            resource: "plugin release metadata",
+            resource: "release metadata",
         })?;
         let text = resp.text().await.context(RequestSnafu {
-            resource: "plugin release metadata body",
+            resource: "release metadata body",
         })?;
         let v: serde_json::Value = serde_json::from_str(&text).context(JsonSnafu {
-            resource: "plugin release metadata",
+            resource: "release metadata",
         })?;
-        let mut out = Vec::new();
-        if let Some(arr) = v.get("assets").and_then(|a| a.as_array()) {
-            for a in arr {
-                let name = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
-                if !name.starts_with(PLUGIN_ASSET_PREFIX) {
-                    continue;
-                }
-                if let Some((plugin, version, platform)) = parse_plugin_asset_name(name, tag) {
-                    out.push(PluginAssetInfo {
-                        plugin,
-                        version,
-                        platform,
-                    });
-                }
+        Ok(v["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|asset| asset["name"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    /// Resolve a fresh install, consulting live release metadata only for Linux
+    /// versions outside the bundled inventory.
+    pub async fn runtime_asset(
+        &self,
+        version: &Version,
+        requested_os: Option<TargetOS>,
+        arch: TargetArch,
+    ) -> Result<Asset> {
+        let os = requested_os.unwrap_or_default();
+        let explicit = requested_os.is_some();
+        if !matches!(os, TargetOS::Linux | TargetOS::Ubuntu)
+            || LinuxPlatform::history(version).is_some()
+        {
+            return Asset::resolve(version, os, arch, explicit, &[]);
+        }
+        let files = self.github_release_files(&version.to_string()).await;
+        self.live_runtime_asset(version, os, arch, explicit, files, Asset::url)
+            .await
+    }
+
+    async fn live_runtime_asset(
+        &self,
+        version: &Version,
+        os: TargetOS,
+        arch: TargetArch,
+        explicit: bool,
+        metadata: Result<Vec<String>>,
+        url: impl Fn(&Asset) -> Result<Url>,
+    ) -> Result<Asset> {
+        match metadata {
+            Ok(files) => return Asset::resolve(version, os, arch, explicit, &files),
+            Err(Error::Request { source, .. })
+                if matches!(
+                    source.status(),
+                    Some(reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS)
+                ) =>
+            {
+                tracing::debug!(%version, "Release metadata unavailable, probing the CDN")
+            }
+            Err(error) => return Err(error),
+        }
+
+        let client = self.http_client()?;
+        for platform in LinuxPlatform::candidates(os, arch, explicit) {
+            let asset = Asset::linux(version, platform);
+            if Self::probe(&client, url(&asset)?, Probe::Archive).await? {
+                return Ok(asset);
             }
         }
-        Ok(out)
+        Err(Error::RuntimeNotPublished {
+            version: version.to_string(),
+            os: format!("{os:?}"),
+            arch: format!("{arch:?}"),
+        })
     }
 
     /// Returns `true` if `url` responds with a successful status to HEAD
@@ -517,20 +561,97 @@ async fn stream_response_to_file(
     Ok(())
 }
 
+pub(crate) struct Checksums {
+    tag: String,
+    content: String,
+}
+
+impl Checksums {
+    pub(crate) fn new(tag: &str, content: String) -> Self {
+        Self {
+            tag: tag.into(),
+            content,
+        }
+    }
+
+    pub(crate) fn get(&self, archive: &str) -> Result<String> {
+        for line in self.content.lines() {
+            let mut fields = line.split_whitespace();
+            if let (Some(hash), Some(name), None) = (fields.next(), fields.next(), fields.next()) {
+                if name == archive
+                    && hash.len() == 64
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Ok(hash.to_ascii_lowercase());
+                }
+            }
+        }
+        Err(Error::ChecksumNotFound {
+            version: self.tag.clone(),
+            asset: archive.into(),
+        })
+    }
+}
+
+pub(crate) fn plugin_assets(files: &[String], tag: &str) -> Vec<PluginAssetInfo> {
+    files
+        .iter()
+        .filter_map(|name| {
+            let (plugin, version, platform) = parse_plugin_asset_name(name, tag)?;
+            Some(PluginAssetInfo {
+                plugin,
+                version,
+                platform,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct Asset {
     pub version: Version,
     pub archive_name: String,
     pub install_name: String,
+    pub linux_platform: Option<LinuxPlatform>,
 }
 
 impl Asset {
-    pub fn new(version: &Version, os: &TargetOS, arch: &TargetArch) -> Self {
+    pub(crate) fn linux(version: &Version, platform: LinuxPlatform) -> Self {
         Self {
             version: version.clone(),
-            archive_name: Self::format_archive_name(version, os, arch),
-            install_name: Self::format_install_name(version, os),
+            archive_name: platform.archive(version),
+            install_name: format!("WasmEdge-{version}-Linux"),
+            linux_platform: Some(platform),
         }
+    }
+
+    fn resolve(
+        version: &Version,
+        os: TargetOS,
+        arch: TargetArch,
+        explicit: bool,
+        files: &[String],
+    ) -> Result<Self> {
+        let (system, suffix) = match os {
+            TargetOS::Linux | TargetOS::Ubuntu => {
+                let platform = LinuxPlatform::resolve(version, os, arch, explicit, files)?;
+                return Ok(Self::linux(version, platform));
+            }
+            TargetOS::Darwin => (
+                "Darwin",
+                match arch {
+                    TargetArch::X86_64 => "darwin_x86_64.tar.gz",
+                    TargetArch::Aarch64 => "darwin_arm64.tar.gz",
+                },
+            ),
+            TargetOS::Windows => ("Windows", "windows.zip"),
+        };
+        Ok(Self {
+            version: version.clone(),
+            archive_name: format!("WasmEdge-{version}-{suffix}"),
+            install_name: format!("WasmEdge-{version}-{system}"),
+            linux_platform: None,
+        })
     }
 
     pub fn url(&self) -> Result<Url> {
@@ -543,72 +664,6 @@ impl Asset {
 
         Ok(url)
     }
-
-    fn format_archive_name(version: &Version, os: &TargetOS, arch: &TargetArch) -> String {
-        use TargetArch as Arch;
-        use TargetOS as OS;
-
-        match (os, arch) {
-            (OS::Ubuntu, Arch::X86_64) => {
-                format!("WasmEdge-{version}-ubuntu20.04_x86_64.tar.gz")
-            }
-            (OS::Ubuntu, Arch::Aarch64) if is_arm_ubuntu_supported(version) => {
-                format!("WasmEdge-{version}-ubuntu20.04_aarch64.tar.gz")
-            }
-            (OS::Linux | OS::Ubuntu, arch) => {
-                let manylinux_version = if is_manylinux2014_supported(version) {
-                    "manylinux2014"
-                } else {
-                    "manylinux_2_28"
-                };
-                let arch = match arch {
-                    Arch::X86_64 => "x86_64",
-                    Arch::Aarch64 => "aarch64",
-                };
-                format!("WasmEdge-{version}-{manylinux_version}_{arch}.tar.gz")
-            }
-            (OS::Darwin, Arch::X86_64) => {
-                format!("WasmEdge-{version}-darwin_x86_64.tar.gz")
-            }
-            (OS::Darwin, Arch::Aarch64) => {
-                format!("WasmEdge-{version}-darwin_arm64.tar.gz")
-            }
-            (OS::Windows, _) => {
-                format!("WasmEdge-{version}-windows.zip")
-            }
-        }
-    }
-
-    fn format_install_name(version: &Version, os: &TargetOS) -> String {
-        use TargetOS as OS;
-
-        match os {
-            OS::Linux | OS::Ubuntu => format!("WasmEdge-{version}-Linux"),
-            OS::Darwin => format!("WasmEdge-{version}-Darwin"),
-            OS::Windows => format!("WasmEdge-{version}-Windows"),
-        }
-    }
-}
-
-static MANYLINUX2014_SUPPORTED_VERSIONS: OnceLock<VersionReq> = OnceLock::new();
-
-fn is_manylinux2014_supported(version: &Version) -> bool {
-    let req = MANYLINUX2014_SUPPORTED_VERSIONS.get_or_init(|| VersionReq {
-        comparators: vec![Comparator {
-            op: semver::Op::LessEq,
-            major: 0,
-            minor: Some(14),
-            patch: None,
-            pre: Prerelease::EMPTY,
-        }],
-    });
-
-    req.matches(version)
-}
-
-fn is_arm_ubuntu_supported(version: &Version) -> bool {
-    // ARM-based Ubuntu 20.04 is supported after 0.13.5
-    version >= &Version::new(0, 13, 5)
 }
 
 fn download_progress_bar(size: u64) -> ProgressBar {
@@ -648,10 +703,9 @@ pub fn latest_installed_version(versions_dir: &Path) -> Result<Option<Version>> 
     Ok(versions.into_iter().next())
 }
 
-pub fn runtime_ge_015(runtime: &str) -> bool {
-    semver::Version::parse(runtime)
-        .map(|v| v >= semver::Version::new(0, 15, 0))
-        .unwrap_or(true)
+/// Whether a download failed because the asset is not, or no longer, published.
+pub(crate) fn is_missing_asset(error: &Error) -> bool {
+    matches!(error, Error::Request { source, .. } if source.status().is_some_and(is_missing_status))
 }
 
 /// Return `true` for 404 and 410: the asset is not, or no longer, published.
@@ -722,8 +776,7 @@ fn parse_plugin_asset_name(name: &str, tag: &str) -> Option<(String, String, Str
     let plat_with_ext = &rest[idx + needle.len()..];
     let platform = plat_with_ext
         .strip_suffix(PLUGIN_TAR_GZ)
-        .or_else(|| plat_with_ext.strip_suffix(PLUGIN_ZIP))
-        .unwrap_or(plat_with_ext);
+        .or_else(|| plat_with_ext.strip_suffix(PLUGIN_ZIP))?;
     Some((plugin.to_string(), tag.to_string(), platform.to_string()))
 }
 
@@ -743,10 +796,7 @@ pub fn plugin_archive_name(plugin: &str, runtime: &str, platform: &str, is_zip: 
 ///
 /// Produces `{base}/{runtime}/WasmEdge-plugin-{plugin}-{runtime}-{platform}.{ext}`
 /// where `ext` is `.zip` when `is_zip` is `true`, else `.tar.gz`. Callers
-/// pick the extension themselves: the runtime installer maps it from the
-/// host OS (Windows → zip, others → tar.gz), but the `plugin list --all`
-/// probe builds *both* variants per host to discover whichever exists on
-/// the release.
+/// select the archive format for their target platform.
 pub fn plugin_asset_url(plugin: &str, runtime: &str, platform: &str, is_zip: bool) -> Result<Url> {
     let filename = plugin_archive_name(plugin, runtime, platform, is_zip);
     let mut url = Url::parse(WASMEDGE_RELEASE_BASE_URL)
@@ -860,86 +910,113 @@ mod tests {
     }
 
     #[test]
-    fn archive_name_ubuntu_x86_64() {
-        let a = Asset::new(&v("0.15.0"), &TargetOS::Ubuntu, &TargetArch::X86_64);
-        assert_eq!(a.archive_name, "WasmEdge-0.15.0-ubuntu20.04_x86_64.tar.gz");
+    fn assets_follow_the_published_files_for_each_tag() {
+        use TargetArch::{Aarch64, X86_64};
+        use TargetOS::{Darwin, Linux, Ubuntu, Windows};
+
+        for (tag, os, arch, suffix) in [
+            ("0.11.0", Ubuntu, X86_64, "manylinux2014_x86_64.tar.gz"),
+            ("0.11.1", Ubuntu, X86_64, "ubuntu20.04_x86_64.tar.gz"),
+            ("0.13.5", Ubuntu, Aarch64, "manylinux2014_aarch64.tar.gz"),
+            (
+                "0.14.0-rc.5",
+                Ubuntu,
+                Aarch64,
+                "manylinux2014_aarch64.tar.gz",
+            ),
+            ("0.14.0", Linux, X86_64, "manylinux2014_x86_64.tar.gz"),
+            (
+                "0.14.1-beta.1",
+                Linux,
+                Aarch64,
+                "manylinux_2_28_aarch64.tar.gz",
+            ),
+            ("0.14.1", Linux, Aarch64, "manylinux2014_aarch64.tar.gz"),
+            (
+                "0.15.0-alpha.1",
+                Linux,
+                X86_64,
+                "manylinux_2_28_x86_64.tar.gz",
+            ),
+            ("0.18.1", Ubuntu, Aarch64, "manylinux_2_28_aarch64.tar.gz"),
+            ("0.18.1", Ubuntu, X86_64, "ubuntu20.04_x86_64.tar.gz"),
+            ("0.15.0", Darwin, Aarch64, "darwin_arm64.tar.gz"),
+            ("0.15.0", Darwin, X86_64, "darwin_x86_64.tar.gz"),
+            ("0.15.0", Windows, X86_64, "windows.zip"),
+        ] {
+            let asset = Asset::resolve(&v(tag), os, arch, false, &[]).unwrap();
+            assert_eq!(asset.archive_name, format!("WasmEdge-{tag}-{suffix}"));
+            let system = if os == Ubuntu { Linux } else { os };
+            assert_eq!(asset.install_name, format!("WasmEdge-{tag}-{system:?}"));
+        }
     }
 
     #[test]
-    fn archive_name_ubuntu_aarch64_requires_0_13_5() {
-        let old = Asset::new(&v("0.13.4"), &TargetOS::Ubuntu, &TargetArch::Aarch64);
+    fn explicit_os_requires_that_build_family() {
+        let asset = |tag, os, arch| Asset::resolve(&v(tag), os, arch, true, &[]);
+        assert!(asset("0.14.0-rc.5", TargetOS::Ubuntu, TargetArch::Aarch64).is_err());
+        let ubuntu = asset("0.18.1", TargetOS::Ubuntu, TargetArch::Aarch64).unwrap();
         assert_eq!(
-            old.archive_name, "WasmEdge-0.13.4-manylinux2014_aarch64.tar.gz",
-            "pre-0.13.5 aarch64 Ubuntu should fall back to manylinux"
+            ubuntu.archive_name,
+            "WasmEdge-0.18.1-ubuntu20.04_aarch64.tar.gz"
         );
-
-        let new = Asset::new(&v("0.13.5"), &TargetOS::Ubuntu, &TargetArch::Aarch64);
+        let linux = asset("0.18.1", TargetOS::Linux, TargetArch::X86_64).unwrap();
         assert_eq!(
-            new.archive_name, "WasmEdge-0.13.5-ubuntu20.04_aarch64.tar.gz",
-            "0.13.5+ aarch64 Ubuntu uses ubuntu20.04 asset"
+            linux.archive_name,
+            "WasmEdge-0.18.1-manylinux_2_28_x86_64.tar.gz"
         );
     }
 
     #[test]
-    fn archive_name_linux_manylinux_split_on_0_15() {
-        let old = Asset::new(&v("0.14.1"), &TargetOS::Linux, &TargetArch::X86_64);
+    fn checksum_must_be_valid_and_match_the_entire_filename() {
+        let digest = "AB".repeat(32);
+        let sums = Checksums {
+            tag: "0.18.1".into(),
+            content: format!(
+                "{digest}  good.tar.gz\nshort  bad.tar.gz\n{digest}  other.tar.gz extra\n"
+            ),
+        };
         assert_eq!(
-            old.archive_name, "WasmEdge-0.14.1-manylinux2014_x86_64.tar.gz",
-            "<= 0.14 uses manylinux2014"
+            sums.get("good.tar.gz").unwrap(),
+            digest.to_ascii_lowercase()
         );
-
-        let new = Asset::new(&v("0.15.0"), &TargetOS::Linux, &TargetArch::X86_64);
-        assert_eq!(
-            new.archive_name, "WasmEdge-0.15.0-manylinux_2_28_x86_64.tar.gz",
-            ">= 0.15 uses manylinux_2_28"
-        );
+        for file in ["ood.tar.gz", "bad.tar.gz", "other.tar.gz", "missing"] {
+            assert!(matches!(
+                sums.get(file),
+                Err(Error::ChecksumNotFound { .. })
+            ));
+        }
     }
 
     #[test]
-    fn archive_name_darwin_uses_arm64_alias() {
-        let a = Asset::new(&v("0.15.0"), &TargetOS::Darwin, &TargetArch::Aarch64);
-        assert_eq!(a.archive_name, "WasmEdge-0.15.0-darwin_arm64.tar.gz");
-
-        let x = Asset::new(&v("0.15.0"), &TargetOS::Darwin, &TargetArch::X86_64);
-        assert_eq!(x.archive_name, "WasmEdge-0.15.0-darwin_x86_64.tar.gz");
-    }
-
-    #[test]
-    fn archive_name_windows_is_zip() {
-        let a = Asset::new(&v("0.15.0"), &TargetOS::Windows, &TargetArch::X86_64);
-        assert_eq!(a.archive_name, "WasmEdge-0.15.0-windows.zip");
-    }
-
-    #[test]
-    fn install_name_per_os() {
-        let lin = Asset::new(&v("0.15.0"), &TargetOS::Linux, &TargetArch::X86_64);
-        assert_eq!(lin.install_name, "WasmEdge-0.15.0-Linux");
-        let ubu = Asset::new(&v("0.15.0"), &TargetOS::Ubuntu, &TargetArch::X86_64);
-        assert_eq!(ubu.install_name, "WasmEdge-0.15.0-Linux");
-        let mac = Asset::new(&v("0.15.0"), &TargetOS::Darwin, &TargetArch::Aarch64);
-        assert_eq!(mac.install_name, "WasmEdge-0.15.0-Darwin");
-        let win = Asset::new(&v("0.15.0"), &TargetOS::Windows, &TargetArch::X86_64);
-        assert_eq!(win.install_name, "WasmEdge-0.15.0-Windows");
-    }
-
-    #[test]
-    fn manylinux2014_supported_boundary() {
-        assert!(is_manylinux2014_supported(&v("0.13.0")));
-        assert!(is_manylinux2014_supported(&v("0.14.99")));
-        assert!(!is_manylinux2014_supported(&v("0.15.0")));
-        assert!(!is_manylinux2014_supported(&v("1.0.0")));
-    }
-
-    #[test]
-    fn arm_ubuntu_supported_boundary() {
-        assert!(!is_arm_ubuntu_supported(&v("0.13.4")));
-        assert!(is_arm_ubuntu_supported(&v("0.13.5")));
-        assert!(is_arm_ubuntu_supported(&v("0.15.0")));
+    fn unknown_tag_uses_exact_release_files() {
+        let version = v("9.0.0-rc.1");
+        let mut files = vec!["WasmEdge-9.0.0-ubuntu20.04_x86_64.tar.gz".to_string()];
+        let resolve = |files: &[String], explicit| {
+            Asset::resolve(
+                &version,
+                TargetOS::Ubuntu,
+                TargetArch::X86_64,
+                explicit,
+                files,
+            )
+        };
+        assert!(resolve(&files, false).is_err());
+        files.push("WasmEdge-9.0.0-rc.1-manylinux_2_28_x86_64.tar.gz".to_string());
+        assert_eq!(resolve(&files, false).unwrap().archive_name, files[1]);
+        assert!(resolve(&files, true).is_err());
     }
 
     #[test]
     fn asset_url_is_valid() {
-        let a = Asset::new(&v("0.15.0"), &TargetOS::Linux, &TargetArch::X86_64);
+        let a = Asset::resolve(
+            &v("0.15.0"),
+            TargetOS::Linux,
+            TargetArch::X86_64,
+            false,
+            &[],
+        )
+        .unwrap();
         let url = a.url().expect("url builds");
         assert_eq!(
             url.as_str(),
@@ -971,20 +1048,6 @@ mod tests {
 
         let picked = latest_installed_version(tmp.path()).unwrap();
         assert_eq!(picked, Some(v("0.15.0")));
-    }
-
-    #[test]
-    fn runtime_ge_015_boundaries() {
-        assert!(!runtime_ge_015("0.14.99"));
-        assert!(runtime_ge_015("0.15.0"));
-        // semver ordering: prereleases sort before the stable release.
-        assert!(
-            !runtime_ge_015("0.15.0-rc.1"),
-            "0.15.0-rc.1 < 0.15.0 per semver rules",
-        );
-        assert!(runtime_ge_015("1.0.0"));
-        // Unparseable input fails open (defensive).
-        assert!(runtime_ge_015("not-a-version"));
     }
 
     #[test]
@@ -1200,6 +1263,101 @@ mod tests {
                 .iter()
                 .map(|(_, path)| path.clone())
                 .collect()
+        }
+    }
+
+    async fn metadata_failure(server: &StubServer, status: u16) -> Result<Vec<String>> {
+        Client::new()
+            .get(server.url(&format!("/200/{status}/metadata")))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .context(RequestSnafu {
+                resource: "release metadata",
+            })?;
+        unreachable!("expected a failing metadata response")
+    }
+
+    #[tokio::test]
+    async fn rate_limited_metadata_uses_the_same_build_preferences_on_the_cdn() {
+        let server = StubServer::start();
+        let client = WasmEdgeApiClient::default();
+        let version = v("0.18.2-rc.2");
+        let resolve = |explicit, metadata| {
+            client.live_runtime_asset(
+                &version,
+                TargetOS::Ubuntu,
+                TargetArch::X86_64,
+                explicit,
+                metadata,
+                |asset| {
+                    let status = if asset.archive_name.contains("ubuntu") {
+                        "404/500"
+                    } else {
+                        "405/oversize"
+                    };
+                    Ok(server.url(&format!("/{status}/{}", asset.archive_name)))
+                },
+            )
+        };
+        let asset = resolve(false, metadata_failure(&server, 429).await)
+            .await
+            .unwrap();
+        assert_eq!(
+            asset.archive_name,
+            "WasmEdge-0.18.2-rc.2-manylinux2014_x86_64.tar.gz"
+        );
+        assert_eq!(server.methods(), ["GET", "HEAD", "HEAD", "GET"]);
+        assert!(server.paths()[1].ends_with("ubuntu20.04_x86_64.tar.gz"));
+        assert!(matches!(
+            resolve(true, metadata_failure(&server, 403).await).await,
+            Err(Error::RuntimeNotPublished { .. })
+        ));
+        assert_eq!(&server.methods()[4..], ["GET", "HEAD"]);
+    }
+
+    #[tokio::test]
+    async fn operational_errors_do_not_change_the_selected_build() {
+        for status in [500, 429] {
+            let server = StubServer::start();
+            let metadata = metadata_failure(&server, status).await;
+            let result = WasmEdgeApiClient::default()
+                .live_runtime_asset(
+                    &v("9.0.0"),
+                    TargetOS::Ubuntu,
+                    TargetArch::X86_64,
+                    false,
+                    metadata,
+                    |_| Ok(server.url("/500/503/archive")),
+                )
+                .await;
+            assert!(matches!(result, Err(Error::Request { .. })));
+            assert_eq!(server.methods().len(), if status == 500 { 1 } else { 3 });
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_asset_downloads_are_recognized() {
+        let server = StubServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let client = WasmEdgeApiClient::default();
+        for (action, missing) in [
+            ("404", true),
+            ("410", true),
+            ("500", false),
+            ("drop", false),
+        ] {
+            let error = client
+                .download_to_path(
+                    server.url(&format!("/200/{action}/plugin.tar.gz")),
+                    &dir.path().join("plugin.tar.gz"),
+                    true,
+                    "plugin download",
+                )
+                .await
+                .expect_err("download fails");
+            assert_eq!(is_missing_asset(&error), missing, "GET {action}");
         }
     }
 

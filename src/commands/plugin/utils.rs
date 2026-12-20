@@ -89,7 +89,6 @@ pub fn find_plugin_shared_objects(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_plugin_filename_generation() {
         let name = plugin_filename("wasi_nn");
