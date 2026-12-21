@@ -16,7 +16,7 @@ esac
 case $(uname) in
     Linux)
         # Prepending library path for Linux
-        export LD_LIBRARY_PATH="{WASMEDGE_LIB_DIR}:${LD_LIBRARY_PATH}"
+        export LD_LIBRARY_PATH="{WASMEDGE_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
         ;;
     Darwin)
         # Prepending library path for macOS

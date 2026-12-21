@@ -235,6 +235,17 @@ impl ShellScript {
             .replace("{WASMEDGE_LIB_DIR}", &wasmedge_lib)
             .replace("{WASMEDGE_PLUGIN_DIR}", &wasmedge_plugin)
     }
+
+    fn matches(self, install_dir: &Path, content: &str) -> bool {
+        let expected = self.content(install_dir);
+        expected == content
+            || (self.name == "env"
+                && expected.replacen(
+                    "${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}",
+                    ":${LD_LIBRARY_PATH}",
+                    1,
+                ) == content)
+    }
 }
 
 fn shell_path_is_ambiguous(path: &Path) -> bool {
@@ -299,7 +310,7 @@ pub(crate) fn managed_shell_script_install_path(name: &str, content: &str) -> Op
             continue;
         };
         let install_dir = PathBuf::from(install_dir);
-        if script.content(&install_dir) == content {
+        if script.matches(&install_dir, content) {
             return Some(install_dir);
         }
     }
@@ -454,7 +465,7 @@ fn cap_managed_shell_script_install_path(
     let Some(script) = managed_shell_script(name) else {
         return Ok(None);
     };
-    if !shell_path_is_ambiguous(target_dir) && content == script.content(target_dir) {
+    if !shell_path_is_ambiguous(target_dir) && script.matches(target_dir, &content) {
         return Ok(Some(target_dir.to_path_buf()));
     }
     let Some(configured_path) = managed_shell_script_install_path(name, &content) else {
@@ -787,6 +798,23 @@ mod tests {
                 "failed to recover the install path from {name}"
             );
         }
+    }
+
+    #[test]
+    fn old_linux_library_path_template_is_still_recognized() {
+        let install_dir = Path::new("./legacy install");
+        let old = managed_shell_script_content("env", install_dir)
+            .unwrap()
+            .replacen(
+                "${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}",
+                ":${LD_LIBRARY_PATH}",
+                1,
+            );
+        assert_eq!(
+            managed_shell_script_install_path("env", &old).as_deref(),
+            Some(install_dir)
+        );
+        assert!(managed_shell_script_install_path("env", &(old + "# user change\n")).is_none());
     }
 
     #[test]

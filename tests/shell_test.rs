@@ -28,16 +28,18 @@ fn test_linux_library_path() {
 
         println!("Env file contents:\n{env_content}");
 
-        let output = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(format!("uname() {{ echo Linux; }}; export -f uname; export LD_LIBRARY_PATH='' && source {} && echo $LD_LIBRARY_PATH", install_dir.join("env").display()))
-            .output()
-            .unwrap();
-
-        let lib_path = String::from_utf8_lossy(&output.stdout);
-        println!("LD_LIBRARY_PATH: {lib_path}");
-        println!("Expected path: {}/{}", install_dir.display(), LIB_DIR);
-        assert!(lib_path.contains(&format!("{}/{}", install_dir.display(), LIB_DIR)));
+        for initialize in ["unset LD_LIBRARY_PATH", "export LD_LIBRARY_PATH=''"] {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("uname() {{ echo Linux; }}; {initialize}; . \"$1\" && printf '%s' \"$LD_LIBRARY_PATH\""), "sh"])
+                .arg(install_dir.join("env"))
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                install_dir.join(LIB_DIR).to_string_lossy()
+            );
+        }
     }
 }
 
