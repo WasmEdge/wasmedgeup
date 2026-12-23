@@ -68,6 +68,14 @@ impl CommandExecutor for ListArgs {
 
             for version in versions {
                 print!("{version}");
+                #[cfg(target_os = "linux")]
+                if let Some(root) =
+                    super::runtime::open_usable_managed_version_dir(&versions_root, &version)?
+                {
+                    if super::runtime::recorded_platform(&root)?.is_none() {
+                        print!(" (legacy installation)");
+                    }
+                }
                 if Some(&version) == current_version.as_ref() {
                     println!(" <- current");
                 } else {

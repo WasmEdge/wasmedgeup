@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use semver::Version as SemVersion;
 use serial_test::serial;
 use tempfile::{tempdir, TempDir};
-use wasmedgeup::system;
+use wasmedgeup::constants::LINUX_BUILD_MARKER;
+use wasmedgeup::target::TargetArch;
 use wasmedgeup::{
-    api::{releases, Asset, ReleasesFilter, WasmEdgeApiClient},
+    api::{releases, ReleasesFilter, WasmEdgeApiClient},
     cli::{CommandContext, CommandExecutor},
     commands::install::InstallArgs,
 };
@@ -18,11 +19,15 @@ const WASM_EDGE_GIT_URL: &str = "https://github.com/WasmEdge/WasmEdge.git";
 /// From a list of versions (tags), return the first prerelease that has a
 /// published asset for the current platform (checked via a HEAD request).
 async fn first_available_prerelease(versions: Vec<SemVersion>) -> Option<SemVersion> {
-    let specs = system::detect();
     let http = reqwest::Client::new();
 
     for v in versions.into_iter().filter(|v| !v.pre.is_empty()) {
-        let asset = Asset::new(&v, &specs.os.os_type, &specs.os.arch);
+        let Ok(asset) = WasmEdgeApiClient::default()
+            .runtime_asset(&v, None, TargetArch::default())
+            .await
+        else {
+            continue;
+        };
         let url = match asset.url() {
             Ok(u) => u,
             Err(_) => continue,
@@ -73,6 +78,20 @@ async fn execute_install_test(
         "WasmEdge binary not found at: {}",
         wasmedge_binary.display()
     );
+
+    let version_dirs: Vec<_> = std::fs::read_dir(install_dir.join("versions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(!version_dirs.is_empty());
+    for dir in version_dirs {
+        assert_eq!(
+            dir.join(LINUX_BUILD_MARKER).is_file(),
+            cfg!(target_os = "linux"),
+            "Linux build marker in {}",
+            dir.display()
+        );
+    }
 }
 
 #[tokio::test]

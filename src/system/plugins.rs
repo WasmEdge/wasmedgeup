@@ -1,15 +1,7 @@
 use crate::error::{Error, Result};
 use crate::system::spec::{LibcKind, OsSpec};
-use crate::target::{TargetArch, TargetOS};
+use crate::target::{linux::LinuxPlatform, TargetArch, TargetOS};
 use semver::Version;
-
-/// Convert architecture to string representation.
-fn arch_to_string(arch: &TargetArch) -> &'static str {
-    match arch {
-        TargetArch::X86_64 => "x86_64",
-        TargetArch::Aarch64 => "aarch64",
-    }
-}
 
 /// Convert architecture to Darwin-specific string (arm64 vs aarch64).
 fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
@@ -24,11 +16,20 @@ fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
 /// Rules:
 /// - macOS: darwin_<darwin-major>-<arch> when available (fallback: darwin_<arch>)
 /// - Windows: windows_x86_64 on x86_64
-/// - Linux (glibc):
-///   - <= 0.14.x: manylinux2014_<arch>
-///   - >= 0.15.x: manylinux_2_28_<arch>
+/// - Linux (glibc): only tags in the bundled release inventory are available offline.
+///
+/// For other Linux tags this returns [`Error::RuntimeNotPublished`] even if
+/// the archive exists online. Use [`crate::api::WasmEdgeApiClient::runtime_asset`]
+/// and its `linux_platform` field for live resolution.
 pub fn plugin_platform_key(os: &OsSpec, runtime_version: &Version) -> Result<String> {
-    let arch_str = arch_to_string(&os.arch);
+    platform_for_release(os, runtime_version, &[])
+}
+
+pub(crate) fn platform_for_release(
+    os: &OsSpec,
+    version: &Version,
+    files: &[String],
+) -> Result<String> {
     match os.os_type {
         TargetOS::Darwin => {
             let darwin_arch = arch_to_darwin_string(&os.arch);
@@ -50,22 +51,19 @@ pub fn plugin_platform_key(os: &OsSpec, runtime_version: &Version) -> Result<Str
             }),
         },
         TargetOS::Linux | TargetOS::Ubuntu => {
-            if matches!(os.libc.kind, LibcKind::Glibc) {
-                let rc_boundary =
-                    Version::parse("0.15.0-rc.0").map_err(|source| Error::SemVer { source })?;
-                let use_ml2014 = runtime_version < &rc_boundary;
-                let key = if use_ml2014 {
-                    format!("manylinux2014_{arch_str}")
-                } else {
-                    format!("manylinux_2_28_{arch_str}")
-                };
-                Ok(key)
-            } else {
-                Err(Error::UnsupportedPlatform {
-                    os: format!("{:?}", os.os_type),
-                    arch: format!("{:?}", os.arch),
-                })
-            }
+            let platform = LinuxPlatform::resolve(version, os.os_type, os.arch, false, files)?;
+            linux_plugin_platform_key(os, platform)
         }
     }
+}
+
+/// Use the complete recorded key, including the target architecture.
+pub fn linux_plugin_platform_key(os: &OsSpec, platform: LinuxPlatform) -> Result<String> {
+    if !matches!(os.libc.kind, LibcKind::Glibc) {
+        return Err(Error::UnsupportedPlatform {
+            os: format!("{:?}", os.os_type),
+            arch: format!("{:?}", os.arch),
+        });
+    }
+    Ok(platform.key().to_owned())
 }

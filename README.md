@@ -36,6 +36,9 @@ Linux GNU builds require glibc 2.28 or newer; musl builds are static.
 | `aarch64-apple-darwin` | macOS | Apple Silicon |
 | `x86_64-pc-windows-msvc` | Windows | x86_64 |
 
+**Intel Macs:** `wasmedgeup` still runs on Intel Macs, but [WasmEdge stopped publishing macOS x86_64 packages](https://github.com/WasmEdge/WasmEdge/pull/5811).
+Run `wasmedgeup install 0.18.1` for the last stable release. The only later builds available are `0.18.2-rc.1`, `0.18.2-rc.2`, and `0.19.0-alpha.1`.
+
 ```sh
 # Example for Linux x86_64
 curl -LO https://github.com/WasmEdge/wasmedgeup/releases/latest/download/wasmedgeup-x86_64-unknown-linux-gnu.tgz
@@ -43,6 +46,8 @@ tar xzf wasmedgeup-x86_64-unknown-linux-gnu.tgz
 ```
 
 ### Option 3: Build from source
+
+Only the latest stable Rust toolchain is supported. The project does not maintain a fixed minimum supported Rust version.
 
 ```sh
 git clone https://github.com/WasmEdge/wasmedgeup.git
@@ -66,13 +71,15 @@ Releases are automated via [Knope](https://knope.tech) and GitHub Actions.
    - Updates `CHANGELOG.md`
    - Opens (or updates) a PR from the `release` branch to `master`
 
-2. **Merge the release PR** — the `release` workflow builds artifacts for all platforms, then runs `knope release` to publish the GitHub release with attached binaries. The crate is then published to crates.io.
+2. **Verify the release candidate** — after Knope pushes a new candidate, `prepare-release` dispatches the Rust workflow on `release`. Before merging, check that the run for the current commit passed. As on code PRs, it builds all seven release archives, checks the GNU glibc baseline, runs native tests and smoke-tests the unpacked native binaries. Validation artifacts are available for three days.
+
+3. **Merge the release PR** — the `release` workflow uses the same builder to rebuild the archives from the merged commit. It publishes only artifacts from that run via `knope release`, then publishes the crate to crates.io.
 
 If a push contains no releasable changes (e.g. `chore(deps):` bumps only), the prepare-release step exits gracefully and no PR is created.
 
 ### Prerequisites
 
-- A **Personal Access Token** stored as the repository secret `PAT` with `contents: write` and `pull-requests: write` scopes. This is required so the release PR triggers CI checks.
+- Allow GitHub Actions to create pull requests. Release preparation uses `GITHUB_TOKEN` to push the candidate and open the PR. A separate job dispatches validation without a personal access token.
 - **Trusted publishing** configured on crates.io for the `wasmedgeup` crate (no secret needed — uses GitHub OIDC).
 
 ## License

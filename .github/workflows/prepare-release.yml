@@ -11,12 +11,14 @@ jobs:
   prepare-release:
     if: "!contains(github.event.head_commit.message, 'chore: prepare release')"
     runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.candidate.outputs.updated }}
     permissions:
       contents: write
       pull-requests: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
@@ -38,3 +40,30 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         continue-on-error: true
+
+      # Knope may push a new commit even when the release PR already exists.
+      - name: Check for a newly pushed release candidate
+        id: candidate
+        run: |
+          candidate=$(git rev-parse HEAD)
+          if [[ "$candidate" != "$GITHUB_SHA" && "$(git ls-remote origin refs/heads/release | cut -f1)" == "$candidate" ]]; then
+            echo 'updated=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  validate-release:
+    needs: prepare-release
+    if: needs.prepare-release.outputs.updated == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      # PR events created with GITHUB_TOKEN can require manual approval.
+      - name: Dispatch Rust validation on the release branch
+        run: gh workflow run rust.yml --repo "$GITHUB_REPOSITORY" --ref release
+        env:
+          GH_TOKEN: ${{ github.token }}
