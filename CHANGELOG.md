@@ -1,3 +1,9 @@
+## 0.3.1 (2026-12-23)
+
+### Fixes
+
+- avoid empty and repeated library path entries in env.sh (#397)
+
 ## 0.3.0 (2026-12-20)
 
 ### Breaking Changes
