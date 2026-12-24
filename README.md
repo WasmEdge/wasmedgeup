@@ -45,6 +45,25 @@ curl -LO https://github.com/WasmEdge/wasmedgeup/releases/latest/download/wasmedg
 tar xzf wasmedgeup-x86_64-unknown-linux-gnu.tgz
 ```
 
+Releases after v0.3.0 include a `SHA256SUM` file with the SHA-256 checksum of each archive. To verify a downloaded archive, run the following in the same directory. The archive is verified only if the output includes `<archive>: OK`.
+
+```sh
+curl -fLO https://github.com/WasmEdge/wasmedgeup/releases/latest/download/SHA256SUM
+sha256sum --ignore-missing -c SHA256SUM            # Linux
+shasum -a 256 --ignore-missing -c SHA256SUM        # macOS
+```
+
+On macOS, use `shasum`: the `sha256sum` shipped with macOS reports success even when no archive was verified.
+
+On Windows, in PowerShell:
+
+```powershell
+curl.exe -fLO https://github.com/WasmEdge/wasmedgeup/releases/latest/download/SHA256SUM
+$archive = "wasmedgeup-x86_64-pc-windows-msvc.tgz"
+$expected = (Select-String -Path SHA256SUM -Pattern ("^([0-9a-f]{64})  " + [regex]::Escape($archive) + "$")).Matches.Groups[1].Value
+if ($expected -and (Get-FileHash -Algorithm SHA256 $archive).Hash -eq $expected) { "${archive}: OK" } else { Write-Error "${archive}: FAILED" }
+```
+
 ### Option 3: Build from source
 
 Only the latest stable Rust toolchain is supported. The project does not maintain a fixed minimum supported Rust version.
@@ -73,7 +92,7 @@ Releases are automated via [Knope](https://knope.tech) and GitHub Actions.
 
 2. **Verify the release candidate** — after Knope pushes a new candidate, `prepare-release` dispatches the Rust workflow on `release`. Before merging, check that the run for the current commit passed. As on code PRs, it builds all seven release archives, checks the GNU glibc baseline, runs native tests and smoke-tests the unpacked native binaries. Validation artifacts are available for three days.
 
-3. **Merge the release PR** — the `release` workflow uses the same builder to rebuild the archives from the merged commit. It publishes only artifacts from that run via `knope release`, then publishes the crate to crates.io.
+3. **Merge the release PR** — the `release` workflow uses the same builder to rebuild the archives from the merged commit. It publishes only artifacts from that run, with their `SHA256SUM` file, via `knope release`, then publishes the crate to crates.io.
 
 If a push contains no releasable changes (e.g. `chore(deps):` bumps only), the prepare-release step exits gracefully and no PR is created.
 
