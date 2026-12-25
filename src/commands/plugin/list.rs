@@ -1,4 +1,4 @@
-use crate::api::{plugin_archive_name, plugin_assets, Checksums};
+use crate::api::{plugin_assets, Checksums};
 use crate::cli::{CommandContext, CommandExecutor};
 use crate::commands::{
     resolve_normalized_install_path,
@@ -9,8 +9,11 @@ use crate::commands::{
 };
 use crate::prelude::*;
 use crate::system;
-use crate::system::plugins::platform_for_release;
+use crate::system::plugins::{
+    darwin_kernel_major, darwin_platform_key, platform_for_release, resolve_plugin_archive,
+};
 use crate::system::OsSpec;
+use crate::target::TargetOS;
 use clap::Args;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -60,10 +63,18 @@ impl CommandExecutor for PluginListArgs {
         let files = ctx.client.github_release_files(&runtime).await?;
         let platform = match installed {
             Some(key) => key,
+            None if os.os_type == TargetOS::Darwin => darwin_platform_key(os.arch),
             None => platform_for_release(&os, &version, &files)?,
         };
 
-        let rows = plugin_rows(&files, &runtime, &platform, self.name.as_deref(), self.all);
+        let rows = plugin_rows_for_release(
+            &files,
+            &runtime,
+            &platform,
+            darwin_kernel_major(&os),
+            self.name.as_deref(),
+            self.all,
+        )?;
         let checksums = if rows.iter().any(|row| row.archive.is_some()) {
             match ctx.client.release_checksums(&runtime).await {
                 Ok(sums) => Some(sums),
@@ -99,27 +110,38 @@ impl Row {
 
 /// List names from this release only. An archive on another platform can
 /// contribute a missing row for --all, but never makes a plugin available.
-fn plugin_rows(
+fn plugin_rows_for_release(
     files: &[String],
     tag: &str,
     platform: &str,
+    darwin_major: Option<u32>,
     filter: Option<&str>,
     all: bool,
-) -> Vec<Row> {
+) -> Result<Vec<Row>> {
     let names: BTreeSet<_> = plugin_assets(files, tag)
         .into_iter()
         .map(|asset| asset.plugin)
         .filter(|name| filter.is_none_or(|filter| filter == name))
         .collect();
-    let is_zip = platform.starts_with("windows_");
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let archive = plugin_archive_name(&name, tag, platform, is_zip);
-            let archive = files.contains(&archive).then_some(archive);
-            (archive.is_some() || all).then_some(Row { name, archive })
-        })
-        .collect()
+    let mut rows = Vec::new();
+    for name in names {
+        match resolve_plugin_archive(files, &name, tag, platform, darwin_major) {
+            Ok(archive) => rows.push(Row {
+                name,
+                archive: Some(archive),
+            }),
+            Err(Error::PluginNotPublished { .. }) => {
+                if all {
+                    rows.push(Row {
+                        name,
+                        archive: None,
+                    });
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(rows)
 }
 
 fn installed_key(
@@ -193,11 +215,22 @@ fn print_plugin_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::plugin_archive_name;
     use crate::commands::runtime::{record_platform, RecordedPlatform};
     use crate::system::{LibcKind, LibcSpec};
     use crate::target::linux::LinuxPlatform;
     use crate::target::{TargetArch, TargetOS};
     use cap_std::{ambient_authority, fs::Dir};
+
+    fn plugin_rows(
+        files: &[String],
+        tag: &str,
+        platform: &str,
+        filter: Option<&str>,
+        all: bool,
+    ) -> Vec<Row> {
+        plugin_rows_for_release(files, tag, platform, None, filter, all).unwrap()
+    }
 
     fn ubuntu_x86_64() -> OsSpec {
         OsSpec {
@@ -339,5 +372,85 @@ mod tests {
             ),
             Err(Error::InvalidPath { .. })
         ));
+    }
+
+    #[test]
+    fn macos_plugin_lookup_resolves_per_plugin_by_darwin_kernel() {
+        let tag = "0.18.1";
+        let files = [
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned(),
+        ];
+        let darwin_25_arm64 = OsSpec {
+            os_type: TargetOS::Darwin,
+            arch: TargetArch::Aarch64,
+            distro: None,
+            version: Some("25.1.0".to_owned()),
+            kernel: None,
+            libc: LibcSpec {
+                kind: LibcKind::Unknown,
+                version: None,
+            },
+        };
+        let platform =
+            platform_for_release(&darwin_25_arm64, &tag.parse().unwrap(), &files).unwrap();
+        assert_eq!(platform, "darwin_arm64");
+        let rows = plugin_rows_for_release(
+            &files,
+            tag,
+            &platform,
+            darwin_kernel_major(&darwin_25_arm64),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2, "expected both plugins, got {rows:?}");
+        assert_eq!(rows[0].name, "wasi_nn-ggml");
+        assert_eq!(rows[0].archive.as_deref(), Some(files[0].as_str()));
+        assert_eq!(rows[1].name, "wasmedge_image");
+        assert_eq!(rows[1].archive.as_deref(), Some(files[1].as_str()));
+
+        let digest = "ab".repeat(32);
+        let sums = Checksums::new(
+            tag,
+            format!("{digest}  {}\n{digest}  {}", files[0], files[1]),
+        );
+        assert_eq!(rows[0].status(Some(&sums)), "available");
+        assert_eq!(rows[1].status(Some(&sums)), "available");
+    }
+
+    #[test]
+    fn macos_plugin_list_uses_unversioned_without_kernel_and_errors_on_fallback_without_kernel() {
+        let tag = "0.18.1";
+        let unversioned_only =
+            ["WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned()];
+        let rows =
+            plugin_rows_for_release(&unversioned_only, tag, "darwin_arm64", None, None, false)
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].archive.as_deref(),
+            Some(unversioned_only[0].as_str())
+        );
+
+        let fallback_needed = [
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned(),
+        ];
+        let err = plugin_rows_for_release(&fallback_needed, tag, "darwin_arm64", None, None, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::DarwinKernelVersion { .. }),
+            "expected DarwinKernelVersion, got {err:?}"
+        );
+
+        let linux_only = [
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasi_nn-openvino-0.18.1-ubuntu20.04_x86_64.tar.gz".to_owned(),
+        ];
+        let rows =
+            plugin_rows_for_release(&linux_only, tag, "darwin_arm64", None, None, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "wasi_nn-ggml");
     }
 }

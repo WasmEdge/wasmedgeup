@@ -792,6 +792,16 @@ pub fn plugin_archive_name(plugin: &str, runtime: &str, platform: &str, is_zip: 
     format!("{PLUGIN_ASSET_PREFIX}{plugin}-{runtime}-{platform}.{ext}")
 }
 
+/// Build the download URL for a resolved plugin archive filename on GitHub releases.
+pub fn plugin_archive_url(runtime: &str, archive_name: &str) -> Result<Url> {
+    let mut url = Url::parse(WASMEDGE_RELEASE_BASE_URL)
+        .expect("WASMEDGE_RELEASE_BASE_URL must be a valid URL");
+    url.path_segments_mut()
+        .expect("base is valid URL")
+        .extend(&[runtime, archive_name]);
+    Ok(url)
+}
+
 /// Build the download URL for a plugin archive on GitHub releases.
 ///
 /// Produces `{base}/{runtime}/WasmEdge-plugin-{plugin}-{runtime}-{platform}.{ext}`
@@ -799,12 +809,7 @@ pub fn plugin_archive_name(plugin: &str, runtime: &str, platform: &str, is_zip: 
 /// select the archive format for their target platform.
 pub fn plugin_asset_url(plugin: &str, runtime: &str, platform: &str, is_zip: bool) -> Result<Url> {
     let filename = plugin_archive_name(plugin, runtime, platform, is_zip);
-    let mut url = Url::parse(WASMEDGE_RELEASE_BASE_URL)
-        .expect("WASMEDGE_RELEASE_BASE_URL must be a valid URL");
-    url.path_segments_mut()
-        .expect("base is valid URL")
-        .extend(&[runtime, &filename]);
-    Ok(url)
+    plugin_archive_url(runtime, &filename)
 }
 
 #[cfg(test)]

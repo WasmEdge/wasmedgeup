@@ -63,7 +63,9 @@ fn installed_platform(
             arch: format!("{arch:?}"),
         });
     }
-    // Keep the host's Darwin version while matching the runtime's architecture.
+    if target_os == TargetOS::Darwin {
+        return Ok(platform.key().to_owned());
+    }
     plugin_platform_key(&OsSpec { arch, ..os.clone() }, version)
 }
 
@@ -107,7 +109,7 @@ mod tests {
         assert_eq!(key(mac_arm, &host).unwrap(), "darwin_arm64");
         assert_eq!(key(mac_x86, &host).unwrap(), "darwin_x86_64");
         host.version = Some("23.4.0".into());
-        assert_eq!(key(mac_x86, &host).unwrap(), "darwin_23-x86_64");
+        assert_eq!(key(mac_x86, &host).unwrap(), "darwin_x86_64");
         assert!(matches!(
             key(windows, &host),
             Err(Error::UnsupportedPlatform { .. })
