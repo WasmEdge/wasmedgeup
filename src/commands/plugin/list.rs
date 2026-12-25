@@ -9,8 +9,11 @@ use crate::commands::{
 };
 use crate::prelude::*;
 use crate::system;
-use crate::system::plugins::{darwin_kernel_major, platform_for_release, resolve_plugin_archive};
+use crate::system::plugins::{
+    darwin_kernel_major, darwin_platform_key, platform_for_release, resolve_plugin_archive,
+};
 use crate::system::OsSpec;
+use crate::target::TargetOS;
 use clap::Args;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,7 @@ impl CommandExecutor for PluginListArgs {
         let files = ctx.client.github_release_files(&runtime).await?;
         let platform = match installed {
             Some(key) => key,
+            None if os.os_type == TargetOS::Darwin => darwin_platform_key(os.arch),
             None => platform_for_release(&os, &version, &files)?,
         };
 
@@ -106,17 +110,6 @@ impl Row {
 
 /// List names from this release only. An archive on another platform can
 /// contribute a missing row for --all, but never makes a plugin available.
-#[cfg(test)]
-fn plugin_rows(
-    files: &[String],
-    tag: &str,
-    platform: &str,
-    filter: Option<&str>,
-    all: bool,
-) -> Vec<Row> {
-    plugin_rows_for_release(files, tag, platform, None, filter, all).unwrap_or_default()
-}
-
 fn plugin_rows_for_release(
     files: &[String],
     tag: &str,
@@ -228,6 +221,16 @@ mod tests {
     use crate::target::linux::LinuxPlatform;
     use crate::target::{TargetArch, TargetOS};
     use cap_std::{ambient_authority, fs::Dir};
+
+    fn plugin_rows(
+        files: &[String],
+        tag: &str,
+        platform: &str,
+        filter: Option<&str>,
+        all: bool,
+    ) -> Vec<Row> {
+        plugin_rows_for_release(files, tag, platform, None, filter, all).unwrap()
+    }
 
     fn ubuntu_x86_64() -> OsSpec {
         OsSpec {
@@ -440,5 +443,14 @@ mod tests {
             matches!(err, Error::DarwinKernelVersion { .. }),
             "expected DarwinKernelVersion, got {err:?}"
         );
+
+        let linux_only = [
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasi_nn-openvino-0.18.1-ubuntu20.04_x86_64.tar.gz".to_owned(),
+        ];
+        let rows =
+            plugin_rows_for_release(&linux_only, tag, "darwin_arm64", None, None, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "wasi_nn-ggml");
     }
 }

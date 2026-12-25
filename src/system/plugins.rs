@@ -15,6 +15,21 @@ fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
     }
 }
 
+/// Return the unversioned Darwin plugin platform key (`darwin_<arch>`).
+pub fn darwin_platform_key(arch: TargetArch) -> String {
+    format!("darwin_{}", arch_to_darwin_string(&arch))
+}
+
+/// Check if `archive` is a versioned Darwin archive (`darwin_<digits>-<arch>`) for `plugin` and `runtime`.
+fn is_versioned_darwin_archive(archive: &str, plugin: &str, runtime: &str, arch: &str) -> bool {
+    let prefix = format!("WasmEdge-plugin-{plugin}-{runtime}-darwin_");
+    let suffix = format!("-{arch}.tar.gz");
+    archive
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix(&suffix))
+        .is_some_and(|ver| !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// Extract the Darwin kernel major version (e.g. `"25.1.0"` -> `Some(25)`).
 pub fn darwin_kernel_major(os: &OsSpec) -> Option<u32> {
     if os.os_type != TargetOS::Darwin {
@@ -57,21 +72,39 @@ pub fn resolve_plugin_archive(
     darwin_major: Option<u32>,
 ) -> Result<String> {
     let is_zip = platform.starts_with("windows_");
+    if let Some(raw_arch) = platform.strip_prefix("darwin_") {
+        let arch = raw_arch.split_once('-').map_or(raw_arch, |(_, a)| a);
+        let unversioned_platform = format!("darwin_{arch}");
+        let primary = plugin_archive_name(plugin, runtime, &unversioned_platform, false);
+        if files.iter().any(|f| f == &primary) {
+            return Ok(primary);
+        }
+        if let Some(major) = darwin_major {
+            for k in (MIN_DARWIN_KERNEL_MAJOR..=major).rev() {
+                let candidate_platform = format!("darwin_{k}-{arch}");
+                let archive = plugin_archive_name(plugin, runtime, &candidate_platform, false);
+                if files.iter().any(|f| f == &archive) {
+                    return Ok(archive);
+                }
+            }
+        } else if files
+            .iter()
+            .any(|f| is_versioned_darwin_archive(f, plugin, runtime, arch))
+        {
+            return Err(Error::DarwinKernelVersion {
+                detail: "missing Darwin kernel major version".to_string(),
+            });
+        }
+        return Err(Error::PluginNotPublished {
+            plugin: plugin.to_string(),
+            version: runtime.to_string(),
+            platform: unversioned_platform,
+            hint: String::new(),
+        });
+    }
     let primary = plugin_archive_name(plugin, runtime, platform, is_zip);
     if files.iter().any(|f| f == &primary) {
         return Ok(primary);
-    }
-    if let Some(arch) = platform.strip_prefix("darwin_") {
-        let major = darwin_major.ok_or_else(|| Error::DarwinKernelVersion {
-            detail: "missing Darwin kernel major version".to_string(),
-        })?;
-        for k in (MIN_DARWIN_KERNEL_MAJOR..=major).rev() {
-            let candidate_platform = format!("darwin_{k}-{arch}");
-            let archive = plugin_archive_name(plugin, runtime, &candidate_platform, false);
-            if files.iter().any(|f| f == &archive) {
-                return Ok(archive);
-            }
-        }
     }
     Err(Error::PluginNotPublished {
         plugin: plugin.to_string(),
@@ -274,5 +307,30 @@ mod tests {
             matches!(err, Error::DarwinKernelVersion { .. }),
             "expected DarwinKernelVersion, got {err:?}"
         );
+
+        let linux_only_files =
+            vec!["WasmEdge-plugin-wasi_nn-openvino-0.18.1-ubuntu20.04_x86_64.tar.gz".to_owned()];
+        let err = resolve_plugin_archive(
+            &linux_only_files,
+            "wasi_nn-openvino",
+            "0.18.1",
+            "darwin_arm64",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::PluginNotPublished { .. }),
+            "expected PluginNotPublished for Linux-only plugin, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_plugin_archive_never_builds_double_kernel_prefix_if_given_versioned_key() {
+        let tag = "0.18.1";
+        let files = vec!["WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned()];
+        let resolved =
+            resolve_plugin_archive(&files, "wasmedge_image", tag, "darwin_25-arm64", Some(25))
+                .unwrap();
+        assert_eq!(resolved, files[0]);
     }
 }

@@ -2,7 +2,9 @@ use semver::Version;
 use wasmedgeup::api::{plugin_archive_name, WasmEdgeApiClient};
 use wasmedgeup::system::{
     self,
-    plugins::{darwin_kernel_major, plugin_platform_key, resolve_plugin_archive},
+    plugins::{
+        darwin_kernel_major, darwin_platform_key, plugin_platform_key, resolve_plugin_archive,
+    },
 };
 use wasmedgeup::target::TargetOS;
 
@@ -34,14 +36,7 @@ async fn plugin_archive_matches_published_platform() {
     let spec = system::detect();
     let runtime = Version::new(0, 15, 0);
     let archive = if spec.os.os_type == TargetOS::Darwin {
-        let base_platform = plugin_platform_key(
-            &system::OsSpec {
-                version: None,
-                ..spec.os.clone()
-            },
-            &runtime,
-        )
-        .expect("platform key");
+        let base_platform = darwin_platform_key(spec.os.arch);
         resolve_plugin_archive(
             &archives,
             "wasi_nn-ggml",
