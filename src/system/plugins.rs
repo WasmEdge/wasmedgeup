@@ -20,12 +20,28 @@ pub fn darwin_kernel_major(os: &OsSpec) -> Option<u32> {
     if os.os_type != TargetOS::Darwin {
         return None;
     }
-    let ver = os.version.as_deref()?;
-    let major = ver.split('.').next()?;
+    require_darwin_kernel_major(os).ok()
+}
+
+/// Extract the Darwin kernel major version, returning [`Error::DarwinKernelVersion`]
+/// if `os.version` is missing or cannot be parsed.
+pub fn require_darwin_kernel_major(os: &OsSpec) -> Result<u32> {
+    let Some(ver) = os.version.as_deref() else {
+        return Err(Error::DarwinKernelVersion {
+            detail: "`uname -r` returned no output".to_string(),
+        });
+    };
+    let major = ver.split('.').next().unwrap_or("");
     if major.is_empty() || !major.chars().all(|c| c.is_ascii_digit()) {
-        return None;
+        return Err(Error::DarwinKernelVersion {
+            detail: format!("unexpected version string {ver:?}"),
+        });
     }
-    major.parse().ok()
+    major
+        .parse::<u32>()
+        .map_err(|e| Error::DarwinKernelVersion {
+            detail: format!("unexpected version string {ver:?}: {e}"),
+        })
 }
 
 /// Resolve the published plugin archive filename for `plugin` at `runtime` on `platform`.
@@ -46,13 +62,14 @@ pub fn resolve_plugin_archive(
         return Ok(primary);
     }
     if let Some(arch) = platform.strip_prefix("darwin_") {
-        if let Some(major) = darwin_major {
-            for k in (MIN_DARWIN_KERNEL_MAJOR..=major).rev() {
-                let candidate_platform = format!("darwin_{k}-{arch}");
-                let archive = plugin_archive_name(plugin, runtime, &candidate_platform, false);
-                if files.iter().any(|f| f == &archive) {
-                    return Ok(archive);
-                }
+        let major = darwin_major.ok_or_else(|| Error::DarwinKernelVersion {
+            detail: "missing Darwin kernel major version".to_string(),
+        })?;
+        for k in (MIN_DARWIN_KERNEL_MAJOR..=major).rev() {
+            let candidate_platform = format!("darwin_{k}-{arch}");
+            let archive = plugin_archive_name(plugin, runtime, &candidate_platform, false);
+            if files.iter().any(|f| f == &archive) {
+                return Ok(archive);
             }
         }
     }
@@ -215,6 +232,26 @@ mod tests {
             resolve_plugin_archive(&files, "wasmedge_image", tag, "darwin_x86_64", Some(25))
                 .unwrap(),
             files[1]
+        );
+    }
+
+    #[test]
+    fn missing_or_unparseable_darwin_kernel_version_does_not_report_plugin_not_published() {
+        for bad_version in [None, Some(""), Some("invalid"), Some(".1.0")] {
+            let os = darwin_os(TargetArch::Aarch64, bad_version);
+            let err = require_darwin_kernel_major(&os).unwrap_err();
+            assert!(
+                matches!(err, Error::DarwinKernelVersion { .. }),
+                "expected DarwinKernelVersion for {bad_version:?}, got {err:?}"
+            );
+        }
+
+        let files = vec!["WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned()];
+        let err = resolve_plugin_archive(&files, "wasmedge_image", "0.18.1", "darwin_arm64", None)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::DarwinKernelVersion { .. }),
+            "expected DarwinKernelVersion, got {err:?}"
         );
     }
 }

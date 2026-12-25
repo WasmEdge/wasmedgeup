@@ -77,6 +77,9 @@ pub enum Error {
     #[snafu(display("Unsupported platform: os={os} arch={arch}"))]
     UnsupportedPlatform { os: String, arch: String },
 
+    #[snafu(display("Could not determine Darwin kernel major version from `uname -r`: {detail}"))]
+    DarwinKernelVersion { detail: String },
+
     #[snafu(display(
         "WasmEdge {version} has no macOS x86_64 package. The last releases for Intel Macs were 0.18.2-rc.2 and 0.19.0-alpha.1. For a stable release, run `wasmedgeup install 0.18.1`."
     ))]

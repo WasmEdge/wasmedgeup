@@ -9,8 +9,11 @@ use crate::commands::{
 };
 use crate::prelude::*;
 use crate::system;
-use crate::system::plugins::{darwin_kernel_major, platform_for_release, resolve_plugin_archive};
+use crate::system::plugins::{
+    platform_for_release, require_darwin_kernel_major, resolve_plugin_archive,
+};
 use crate::system::OsSpec;
+use crate::target::TargetOS;
 use clap::Args;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -63,11 +66,16 @@ impl CommandExecutor for PluginListArgs {
             None => platform_for_release(&os, &version, &files)?,
         };
 
+        let darwin_major = if os.os_type == TargetOS::Darwin {
+            Some(require_darwin_kernel_major(&os)?)
+        } else {
+            None
+        };
         let rows = plugin_rows(
             &files,
             &runtime,
             &platform,
-            darwin_kernel_major(&os),
+            darwin_major,
             self.name.as_deref(),
             self.all,
         );
@@ -203,7 +211,7 @@ mod tests {
     use crate::commands::runtime::{record_platform, RecordedPlatform};
     use crate::system::{LibcKind, LibcSpec};
     use crate::target::linux::LinuxPlatform;
-    use crate::target::{TargetArch, TargetOS};
+    use crate::target::TargetArch;
     use cap_std::{ambient_authority, fs::Dir};
 
     fn ubuntu_x86_64() -> OsSpec {
@@ -373,7 +381,7 @@ mod tests {
             &files,
             tag,
             &platform,
-            darwin_kernel_major(&darwin_25_arm64),
+            Some(require_darwin_kernel_major(&darwin_25_arm64).unwrap()),
             None,
             false,
         );
