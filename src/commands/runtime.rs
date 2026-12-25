@@ -8,7 +8,7 @@ use cap_std::fs::{Dir, OpenOptions};
 use semver::Version;
 
 use crate::{
-    constants::{LINUX_BUILD_MARKER, VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT},
+    constants::{PLATFORM_MARKER, VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT},
     fs::{cap_version_has_runtime, open_cap_dir_nofollow, open_dir_nofollow},
     prelude::*,
     target::{linux::LinuxPlatform, TargetArch, TargetOS},
@@ -164,9 +164,7 @@ pub(crate) fn cap_file_matches(dir: &Dir, name: &str, expected: &str) -> std::io
         return Ok(false);
     }
 
-    let mut options = OpenOptions::new();
-    options.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
-    let file = match dir.open_with(name, &options) {
+    let file = match dir.open_with(name, &read_file_options()) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
@@ -197,8 +195,7 @@ pub(crate) fn installed_version_root(
     open_managed_version_dir(&versions_root, Path::new(&version.to_string()))
 }
 
-/// Linux hosts can install foreign archives too. Keep their target distinct
-/// from both a Linux build and a legacy installation with no recorded target.
+/// The target of an installed runtime can differ from the current host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordedPlatform {
     Linux(LinuxPlatform),
@@ -234,13 +231,7 @@ impl RecordedPlatform {
     }
 }
 
-pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<RecordedPlatform>> {
-    match root.symlink_metadata(LINUX_BUILD_MARKER) {
-        Ok(meta) if !meta.is_file() || meta.len() > 64 => return Ok(None),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        _ => {}
-    }
+fn read_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -248,7 +239,17 @@ pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<RecordedPl
         use cap_primitives::fs::OpenOptionsExt;
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
-    let file = match root.open_with(LINUX_BUILD_MARKER, &options) {
+    options
+}
+
+pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<RecordedPlatform>> {
+    match root.symlink_metadata(PLATFORM_MARKER) {
+        Ok(meta) if !meta.is_file() || meta.len() > 64 => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        _ => {}
+    }
+    let file = match root.open_with(PLATFORM_MARKER, &read_file_options()) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -264,6 +265,60 @@ pub(crate) fn recorded_platform(root: &Dir) -> std::io::Result<Option<RecordedPl
         .and_then(RecordedPlatform::parse))
 }
 
+/// Older macOS installs did not record --arch. Inspect the pinned runtime
+/// without executing it or writing anything during plugin discovery.
+pub(crate) fn legacy_darwin_platform(root: &Dir, version: &Version) -> Result<RecordedPlatform> {
+    // A malformed or redirected record is not an unmarked installation.
+    match root.symlink_metadata(PLATFORM_MARKER) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => {
+            return Err(Error::UnknownPlatform {
+                version: version.to_string(),
+            })
+        }
+    }
+    darwin_executable_arch(root)
+        .map(RecordedPlatform::Darwin)
+        .map_err(|source| Error::Io {
+            action: "determine the macOS runtime architecture".into(),
+            path: format!("versions/{version}/bin/wasmedge"),
+            source,
+        })
+}
+
+fn darwin_executable_arch(root: &Dir) -> std::io::Result<TargetArch> {
+    // The Darwin release archives contain thin, little-endian mach_header_64
+    // executables. A universal binary would not identify a single target.
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_EXECUTE: u32 = 2;
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+    let bin = open_cap_dir_nofollow(root, Path::new("bin"))?;
+    let mut file = bin.open_with("wasmedge", &read_file_options())?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    let mut header = [0; 32];
+    file.read_exact(&mut header)?;
+    if header[..4] == MH_MAGIC_64.to_le_bytes() && header[12..16] == MH_EXECUTE.to_le_bytes() {
+        if header[4..8] == CPU_TYPE_X86_64.to_le_bytes() {
+            return Ok(TargetArch::X86_64);
+        }
+        if header[4..8] == CPU_TYPE_ARM64.to_le_bytes() {
+            return Ok(TargetArch::Aarch64);
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::InvalidData,
+        "expected a single-architecture arm64 or x86_64 Mach-O executable",
+    ))
+}
+
 pub(crate) fn require_platform(root: &Dir, version: &Version) -> Result<LinuxPlatform> {
     match recorded_platform(root)? {
         Some(RecordedPlatform::Linux(platform)) => Ok(platform),
@@ -277,14 +332,14 @@ pub(crate) fn require_platform(root: &Dir, version: &Version) -> Result<LinuxPla
     }
 }
 
-/// Only written inside an unpublished staging directory. A reinstall never changes it.
+/// Write a fresh install's platform before publishing its staging directory.
 pub(crate) fn record_platform(root: &Dir, platform: RecordedPlatform) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options
         .write(true)
         .create_new(true)
         ._cap_fs_ext_follow(FollowSymlinks::No);
-    let mut file = root.open_with(LINUX_BUILD_MARKER, &options)?;
+    let mut file = root.open_with(PLATFORM_MARKER, &options)?;
     writeln!(file, "{}", platform.key())?;
     file.sync_data()
 }
@@ -376,6 +431,18 @@ pub(crate) fn lock_directory(root: &Dir) -> Result<std::fs::File> {
 }
 
 #[cfg(test)]
+pub(super) fn test_macho_header(arch: TargetArch) -> [u8; 32] {
+    let cpu = match arch {
+        TargetArch::X86_64 => 7,
+        TargetArch::Aarch64 => 12,
+    };
+    let mut header = [0; 32];
+    header[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, cpu, 0, 0, 1]);
+    header[12] = 2; // MH_EXECUTE
+    header
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cap_std::ambient_authority;
@@ -448,7 +515,7 @@ mod tests {
             "ubuntu20.04_aarch64\nextra",
             "../outside\n",
         ] {
-            dir.write(LINUX_BUILD_MARKER, invalid).unwrap();
+            dir.write(PLATFORM_MARKER, invalid).unwrap();
             assert!(matches!(
                 require_platform(&dir, &version),
                 Err(Error::UnknownPlatform { .. })
@@ -462,8 +529,58 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
         dir.write("external", "ubuntu20.04_x86_64\n").unwrap();
-        std::os::unix::fs::symlink("external", root.path().join(LINUX_BUILD_MARKER)).unwrap();
+        std::os::unix::fs::symlink("external", root.path().join(PLATFORM_MARKER)).unwrap();
         assert_eq!(recorded_platform(&dir).unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_darwin_rejects_ambiguous_or_invalid_binaries() {
+        let root = cap_tempfile::tempdir(ambient_authority()).unwrap();
+        root.create_dir("bin").unwrap();
+        let version = Version::new(0, 18, 1);
+        let executable = test_macho_header(TargetArch::X86_64);
+        let mut unsupported = executable;
+        unsupported[4] = 18; // PowerPC
+        let mut dylib = executable;
+        dylib[12] = 6;
+        let mut universal = executable;
+        universal[..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        for invalid in [
+            &executable[..16],
+            &unsupported,
+            &dylib,
+            &universal,
+            b"unknown",
+        ] {
+            root.write("bin/wasmedge", invalid).unwrap();
+            let error = legacy_darwin_platform(&root, &version)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("macOS runtime architecture"), "{error}");
+            assert!(error.contains("versions/0.18.1/bin/wasmedge"), "{error}");
+        }
+
+        root.write("bin/wasmedge", executable).unwrap();
+        root.write(PLATFORM_MARKER, "invalid\n").unwrap();
+        assert!(matches!(
+            legacy_darwin_platform(&root, &version),
+            Err(Error::UnknownPlatform { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_darwin_does_not_follow_bin_or_executable_symlinks() {
+        let root = cap_tempfile::tempdir(ambient_authority()).unwrap();
+        root.create_dir("real").unwrap();
+        root.write("real/wasmedge", test_macho_header(TargetArch::X86_64))
+            .unwrap();
+        root.symlink("real", "bin").unwrap();
+        assert!(darwin_executable_arch(&root).is_err());
+        root.remove_file("bin").unwrap();
+        root.create_dir("bin").unwrap();
+        root.symlink("../real/wasmedge", "bin/wasmedge").unwrap();
+        assert!(darwin_executable_arch(&root).is_err());
     }
 
     #[cfg(target_os = "linux")]
