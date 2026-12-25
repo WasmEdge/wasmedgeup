@@ -10,7 +10,7 @@ use walkdir::WalkDir;
 use crate::api::{
     is_missing_asset, plugin_archive_name, plugin_archive_url, plugin_asset_url, WasmEdgeApiClient,
 };
-use crate::system::plugins::{require_darwin_kernel_major, resolve_plugin_archive};
+use crate::system::plugins::{darwin_kernel_major, resolve_plugin_archive};
 use crate::system::OsSpec;
 use crate::target::{linux::LinuxPlatform, TargetArch, TargetOS};
 use crate::{
@@ -162,13 +162,12 @@ impl CommandExecutor for PluginInstallArgs {
             &staging_parent,
             "wasmedgeup-plugins",
         )?);
-        let (darwin_files, darwin_major) = if os.os_type == TargetOS::Darwin {
-            let major = require_darwin_kernel_major(&os)?;
-            let files = ctx.client.github_release_files(&pver).await?;
-            (Some(files), Some(major))
+        let darwin_files = if os.os_type == TargetOS::Darwin {
+            Some(ctx.client.github_release_files(&pver).await?)
         } else {
-            (None, None)
+            None
         };
+        let darwin_major = darwin_kernel_major(&os);
         for name in names {
             tracing::debug!(%name, %pver, platform_key = %os_key, "Resolved plugin asset platform key");
 

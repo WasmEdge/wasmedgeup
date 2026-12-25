@@ -246,9 +246,30 @@ mod tests {
             );
         }
 
-        let files = vec!["WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned()];
-        let err = resolve_plugin_archive(&files, "wasmedge_image", "0.18.1", "darwin_arm64", None)
-            .unwrap_err();
+        let unversioned_files =
+            vec!["WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned()];
+        assert_eq!(
+            resolve_plugin_archive(
+                &unversioned_files,
+                "wasi_nn-ggml",
+                "0.18.1",
+                "darwin_arm64",
+                None
+            )
+            .unwrap(),
+            unversioned_files[0]
+        );
+
+        let fallback_files =
+            vec!["WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned()];
+        let err = resolve_plugin_archive(
+            &fallback_files,
+            "wasmedge_image",
+            "0.18.1",
+            "darwin_arm64",
+            None,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, Error::DarwinKernelVersion { .. }),
             "expected DarwinKernelVersion, got {err:?}"

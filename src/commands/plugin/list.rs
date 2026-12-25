@@ -9,11 +9,8 @@ use crate::commands::{
 };
 use crate::prelude::*;
 use crate::system;
-use crate::system::plugins::{
-    platform_for_release, require_darwin_kernel_major, resolve_plugin_archive,
-};
+use crate::system::plugins::{darwin_kernel_major, platform_for_release, resolve_plugin_archive};
 use crate::system::OsSpec;
-use crate::target::TargetOS;
 use clap::Args;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -66,19 +63,14 @@ impl CommandExecutor for PluginListArgs {
             None => platform_for_release(&os, &version, &files)?,
         };
 
-        let darwin_major = if os.os_type == TargetOS::Darwin {
-            Some(require_darwin_kernel_major(&os)?)
-        } else {
-            None
-        };
-        let rows = plugin_rows(
+        let rows = plugin_rows_for_release(
             &files,
             &runtime,
             &platform,
-            darwin_major,
+            darwin_kernel_major(&os),
             self.name.as_deref(),
             self.all,
-        );
+        )?;
         let checksums = if rows.iter().any(|row| row.archive.is_some()) {
             match ctx.client.release_checksums(&runtime).await {
                 Ok(sums) => Some(sums),
@@ -114,26 +106,49 @@ impl Row {
 
 /// List names from this release only. An archive on another platform can
 /// contribute a missing row for --all, but never makes a plugin available.
+#[cfg(test)]
 fn plugin_rows(
+    files: &[String],
+    tag: &str,
+    platform: &str,
+    filter: Option<&str>,
+    all: bool,
+) -> Vec<Row> {
+    plugin_rows_for_release(files, tag, platform, None, filter, all).unwrap_or_default()
+}
+
+fn plugin_rows_for_release(
     files: &[String],
     tag: &str,
     platform: &str,
     darwin_major: Option<u32>,
     filter: Option<&str>,
     all: bool,
-) -> Vec<Row> {
+) -> Result<Vec<Row>> {
     let names: BTreeSet<_> = plugin_assets(files, tag)
         .into_iter()
         .map(|asset| asset.plugin)
         .filter(|name| filter.is_none_or(|filter| filter == name))
         .collect();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let archive = resolve_plugin_archive(files, &name, tag, platform, darwin_major).ok();
-            (archive.is_some() || all).then_some(Row { name, archive })
-        })
-        .collect()
+    let mut rows = Vec::new();
+    for name in names {
+        match resolve_plugin_archive(files, &name, tag, platform, darwin_major) {
+            Ok(archive) => rows.push(Row {
+                name,
+                archive: Some(archive),
+            }),
+            Err(Error::PluginNotPublished { .. }) => {
+                if all {
+                    rows.push(Row {
+                        name,
+                        archive: None,
+                    });
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(rows)
 }
 
 fn installed_key(
@@ -211,7 +226,7 @@ mod tests {
     use crate::commands::runtime::{record_platform, RecordedPlatform};
     use crate::system::{LibcKind, LibcSpec};
     use crate::target::linux::LinuxPlatform;
-    use crate::target::TargetArch;
+    use crate::target::{TargetArch, TargetOS};
     use cap_std::{ambient_authority, fs::Dir};
 
     fn ubuntu_x86_64() -> OsSpec {
@@ -239,7 +254,7 @@ mod tests {
         let platform = platform_for_release(&ubuntu_x86_64(), &tag.parse().unwrap(), &files)
             .expect("preview platform");
         assert_eq!(platform, "manylinux_2_28_x86_64");
-        let rows = plugin_rows(&files, tag, &platform, None, None, false);
+        let rows = plugin_rows(&files, tag, &platform, None, false);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "wasi_crypto");
         assert_eq!(rows[0].archive.as_ref(), Some(&files[1]));
@@ -256,7 +271,7 @@ mod tests {
         ] {
             let base = format!("WasmEdge-plugin-wasi_nn-ggml-{tag}-{platform}");
             let files = [format!("{base}.{extension}")];
-            let rows = plugin_rows(&files, tag, platform, None, None, false);
+            let rows = plugin_rows(&files, tag, platform, None, false);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].status(None), unverified);
 
@@ -279,7 +294,7 @@ mod tests {
             plugin_archive_name("wasi_nn-ggml-noavx", tag, linux, true),
             plugin_archive_name("wrong-version", "0.17.2", linux, false),
         ];
-        let rows = plugin_rows(&files, tag, linux, None, None, true);
+        let rows = plugin_rows(&files, tag, linux, None, true);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "wasi_crypto");
         let sums = Checksums::new(tag, format!("{}  {}", "ab".repeat(32), files[1]));
@@ -287,9 +302,9 @@ mod tests {
         assert_eq!(rows[1].name, "wasi_nn-ggml-noavx");
         assert_eq!(rows[1].status(Some(&sums)), "not found");
         assert_eq!(rows[1].status(None), "not found");
-        assert_eq!(plugin_rows(&files, tag, linux, None, None, false).len(), 1);
+        assert_eq!(plugin_rows(&files, tag, linux, None, false).len(), 1);
         assert_eq!(
-            plugin_rows(&files, tag, ubuntu, None, Some("wasi_nn-ggml-noavx"), false).len(),
+            plugin_rows(&files, tag, ubuntu, Some("wasi_nn-ggml-noavx"), false).len(),
             1
         );
     }
@@ -377,14 +392,15 @@ mod tests {
         let platform =
             platform_for_release(&darwin_25_arm64, &tag.parse().unwrap(), &files).unwrap();
         assert_eq!(platform, "darwin_arm64");
-        let rows = plugin_rows(
+        let rows = plugin_rows_for_release(
             &files,
             tag,
             &platform,
-            Some(require_darwin_kernel_major(&darwin_25_arm64).unwrap()),
+            darwin_kernel_major(&darwin_25_arm64),
             None,
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(rows.len(), 2, "expected both plugins, got {rows:?}");
         assert_eq!(rows[0].name, "wasi_nn-ggml");
         assert_eq!(rows[0].archive.as_deref(), Some(files[0].as_str()));
@@ -398,5 +414,31 @@ mod tests {
         );
         assert_eq!(rows[0].status(Some(&sums)), "available");
         assert_eq!(rows[1].status(Some(&sums)), "available");
+    }
+
+    #[test]
+    fn macos_plugin_list_uses_unversioned_without_kernel_and_errors_on_fallback_without_kernel() {
+        let tag = "0.18.1";
+        let unversioned_only =
+            ["WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned()];
+        let rows =
+            plugin_rows_for_release(&unversioned_only, tag, "darwin_arm64", None, None, false)
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].archive.as_deref(),
+            Some(unversioned_only[0].as_str())
+        );
+
+        let fallback_needed = [
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned(),
+        ];
+        let err = plugin_rows_for_release(&fallback_needed, tag, "darwin_arm64", None, None, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::DarwinKernelVersion { .. }),
+            "expected DarwinKernelVersion, got {err:?}"
+        );
     }
 }
