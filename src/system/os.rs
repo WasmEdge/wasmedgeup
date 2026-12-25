@@ -24,12 +24,20 @@ fn detect_os_unix() -> (OsSpec, Vec<String>, Vec<String>) {
     let os_type = TargetOS::default();
     let arch = TargetArch::default();
 
-    let (distro, version) = read_os_release().unwrap_or_else(|e| {
-        errors.push(format!("os-release: {e}"));
-        (None, None)
-    });
+    let (distro, version) = if os_type == TargetOS::Darwin {
+        let version = uname("-r").unwrap_or_else(|e| {
+            errors.push(format!("uname -r: {e}"));
+            None
+        });
+        (None, version)
+    } else {
+        read_os_release().unwrap_or_else(|e| {
+            errors.push(format!("os-release: {e}"));
+            (None, None)
+        })
+    };
 
-    let kernel = uname_kernel().unwrap_or_else(|e| {
+    let kernel = uname("-srm").unwrap_or_else(|e| {
         errors.push(format!("uname: {e}"));
         None
     });
@@ -104,9 +112,9 @@ fn read_os_release() -> Result<(Option<String>, Option<String>), String> {
 }
 
 #[cfg(unix)]
-fn uname_kernel() -> Result<Option<String>, String> {
+fn uname(flag: &str) -> Result<Option<String>, String> {
     let out = Command::new("uname")
-        .arg("-srm")
+        .arg(flag)
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {

@@ -7,7 +7,10 @@ use cap_std::fs::Dir;
 use clap::{value_parser, Args};
 use walkdir::WalkDir;
 
-use crate::api::{is_missing_asset, plugin_archive_name, plugin_asset_url, WasmEdgeApiClient};
+use crate::api::{
+    is_missing_asset, plugin_archive_name, plugin_archive_url, plugin_asset_url, WasmEdgeApiClient,
+};
+use crate::system::plugins::{darwin_kernel_major, resolve_plugin_archive};
 use crate::system::OsSpec;
 use crate::target::{linux::LinuxPlatform, TargetArch, TargetOS};
 use crate::{
@@ -159,10 +162,25 @@ impl CommandExecutor for PluginInstallArgs {
             &staging_parent,
             "wasmedgeup-plugins",
         )?);
+        let darwin_files = if os.os_type == TargetOS::Darwin {
+            Some(ctx.client.github_release_files(&pver).await?)
+        } else {
+            None
+        };
+        let darwin_major = darwin_kernel_major(&os);
         for name in names {
             tracing::debug!(%name, %pver, platform_key = %os_key, "Resolved plugin asset platform key");
 
-            let url = plugin_asset_url(name, &pver, &os_key, is_zip)?;
+            let (archive_name, url) = if let Some(files) = &darwin_files {
+                let archive_name =
+                    resolve_plugin_archive(files, name, &pver, &os_key, darwin_major)?;
+                let url = plugin_archive_url(&pver, &archive_name)?;
+                (archive_name, url)
+            } else {
+                let archive_name = plugin_archive_name(name, &pver, &os_key, is_zip);
+                let url = plugin_asset_url(name, &pver, &os_key, is_zip)?;
+                (archive_name, url)
+            };
             tracing::debug!(%name, %pver, %url, "Downloading plugin");
 
             let workspace =
@@ -211,7 +229,6 @@ impl CommandExecutor for PluginInstallArgs {
                 })?;
 
             if let Some(checksums) = &checksums {
-                let archive_name = plugin_archive_name(name, &pver, &os_key, is_zip);
                 let expected = checksums.get(&archive_name)?;
                 WasmEdgeApiClient::verify_file_checksum(&mut file, &expected).await?;
             }

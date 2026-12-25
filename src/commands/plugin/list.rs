@@ -1,4 +1,4 @@
-use crate::api::{plugin_archive_name, plugin_assets, Checksums};
+use crate::api::{plugin_assets, Checksums};
 use crate::cli::{CommandContext, CommandExecutor};
 use crate::commands::{
     resolve_normalized_install_path,
@@ -9,7 +9,7 @@ use crate::commands::{
 };
 use crate::prelude::*;
 use crate::system;
-use crate::system::plugins::platform_for_release;
+use crate::system::plugins::{darwin_kernel_major, platform_for_release, resolve_plugin_archive};
 use crate::system::OsSpec;
 use clap::Args;
 use std::collections::BTreeSet;
@@ -63,7 +63,14 @@ impl CommandExecutor for PluginListArgs {
             None => platform_for_release(&os, &version, &files)?,
         };
 
-        let rows = plugin_rows(&files, &runtime, &platform, self.name.as_deref(), self.all);
+        let rows = plugin_rows(
+            &files,
+            &runtime,
+            &platform,
+            darwin_kernel_major(&os),
+            self.name.as_deref(),
+            self.all,
+        );
         let checksums = if rows.iter().any(|row| row.archive.is_some()) {
             match ctx.client.release_checksums(&runtime).await {
                 Ok(sums) => Some(sums),
@@ -103,6 +110,7 @@ fn plugin_rows(
     files: &[String],
     tag: &str,
     platform: &str,
+    darwin_major: Option<u32>,
     filter: Option<&str>,
     all: bool,
 ) -> Vec<Row> {
@@ -111,12 +119,10 @@ fn plugin_rows(
         .map(|asset| asset.plugin)
         .filter(|name| filter.is_none_or(|filter| filter == name))
         .collect();
-    let is_zip = platform.starts_with("windows_");
     names
         .into_iter()
         .filter_map(|name| {
-            let archive = plugin_archive_name(&name, tag, platform, is_zip);
-            let archive = files.contains(&archive).then_some(archive);
+            let archive = resolve_plugin_archive(files, &name, tag, platform, darwin_major).ok();
             (archive.is_some() || all).then_some(Row { name, archive })
         })
         .collect()
@@ -193,6 +199,7 @@ fn print_plugin_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::plugin_archive_name;
     use crate::commands::runtime::{record_platform, RecordedPlatform};
     use crate::system::{LibcKind, LibcSpec};
     use crate::target::linux::LinuxPlatform;
@@ -224,7 +231,7 @@ mod tests {
         let platform = platform_for_release(&ubuntu_x86_64(), &tag.parse().unwrap(), &files)
             .expect("preview platform");
         assert_eq!(platform, "manylinux_2_28_x86_64");
-        let rows = plugin_rows(&files, tag, &platform, None, false);
+        let rows = plugin_rows(&files, tag, &platform, None, None, false);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "wasi_crypto");
         assert_eq!(rows[0].archive.as_ref(), Some(&files[1]));
@@ -241,7 +248,7 @@ mod tests {
         ] {
             let base = format!("WasmEdge-plugin-wasi_nn-ggml-{tag}-{platform}");
             let files = [format!("{base}.{extension}")];
-            let rows = plugin_rows(&files, tag, platform, None, false);
+            let rows = plugin_rows(&files, tag, platform, None, None, false);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].status(None), unverified);
 
@@ -264,7 +271,7 @@ mod tests {
             plugin_archive_name("wasi_nn-ggml-noavx", tag, linux, true),
             plugin_archive_name("wrong-version", "0.17.2", linux, false),
         ];
-        let rows = plugin_rows(&files, tag, linux, None, true);
+        let rows = plugin_rows(&files, tag, linux, None, None, true);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].name, "wasi_crypto");
         let sums = Checksums::new(tag, format!("{}  {}", "ab".repeat(32), files[1]));
@@ -272,9 +279,9 @@ mod tests {
         assert_eq!(rows[1].name, "wasi_nn-ggml-noavx");
         assert_eq!(rows[1].status(Some(&sums)), "not found");
         assert_eq!(rows[1].status(None), "not found");
-        assert_eq!(plugin_rows(&files, tag, linux, None, false).len(), 1);
+        assert_eq!(plugin_rows(&files, tag, linux, None, None, false).len(), 1);
         assert_eq!(
-            plugin_rows(&files, tag, ubuntu, Some("wasi_nn-ggml-noavx"), false).len(),
+            plugin_rows(&files, tag, ubuntu, None, Some("wasi_nn-ggml-noavx"), false).len(),
             1
         );
     }
@@ -339,5 +346,49 @@ mod tests {
             ),
             Err(Error::InvalidPath { .. })
         ));
+    }
+
+    #[test]
+    fn macos_plugin_lookup_resolves_per_plugin_by_darwin_kernel() {
+        let tag = "0.18.1";
+        let files = [
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned(),
+        ];
+        let darwin_25_arm64 = OsSpec {
+            os_type: TargetOS::Darwin,
+            arch: TargetArch::Aarch64,
+            distro: None,
+            version: Some("25.1.0".to_owned()),
+            kernel: None,
+            libc: LibcSpec {
+                kind: LibcKind::Unknown,
+                version: None,
+            },
+        };
+        let platform =
+            platform_for_release(&darwin_25_arm64, &tag.parse().unwrap(), &files).unwrap();
+        assert_eq!(platform, "darwin_arm64");
+        let rows = plugin_rows(
+            &files,
+            tag,
+            &platform,
+            darwin_kernel_major(&darwin_25_arm64),
+            None,
+            false,
+        );
+        assert_eq!(rows.len(), 2, "expected both plugins, got {rows:?}");
+        assert_eq!(rows[0].name, "wasi_nn-ggml");
+        assert_eq!(rows[0].archive.as_deref(), Some(files[0].as_str()));
+        assert_eq!(rows[1].name, "wasmedge_image");
+        assert_eq!(rows[1].archive.as_deref(), Some(files[1].as_str()));
+
+        let digest = "ab".repeat(32);
+        let sums = Checksums::new(
+            tag,
+            format!("{digest}  {}\n{digest}  {}", files[0], files[1]),
+        );
+        assert_eq!(rows[0].status(Some(&sums)), "available");
+        assert_eq!(rows[1].status(Some(&sums)), "available");
     }
 }

@@ -1,7 +1,11 @@
+use crate::api::plugin_archive_name;
 use crate::error::{Error, Result};
 use crate::system::spec::{LibcKind, OsSpec};
 use crate::target::{linux::LinuxPlatform, TargetArch, TargetOS};
 use semver::Version;
+
+/// Lowest Darwin kernel major version probed during macOS plugin lookup.
+pub const MIN_DARWIN_KERNEL_MAJOR: u32 = 22;
 
 /// Convert architecture to Darwin-specific string (arm64 vs aarch64).
 fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
@@ -9,6 +13,55 @@ fn arch_to_darwin_string(arch: &TargetArch) -> &'static str {
         TargetArch::Aarch64 => "arm64",
         TargetArch::X86_64 => "x86_64",
     }
+}
+
+/// Extract the Darwin kernel major version (e.g. `"25.1.0"` -> `Some(25)`).
+pub fn darwin_kernel_major(os: &OsSpec) -> Option<u32> {
+    if os.os_type != TargetOS::Darwin {
+        return None;
+    }
+    let ver = os.version.as_deref()?;
+    let major = ver.split('.').next()?;
+    if major.is_empty() || !major.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    major.parse().ok()
+}
+
+/// Resolve the published plugin archive filename for `plugin` at `runtime` on `platform`.
+///
+/// On macOS (`darwin_<arch>`), tries `darwin_<arch>` first, then `darwin_<k>-<arch>`
+/// from `darwin_major` down to [`MIN_DARWIN_KERNEL_MAJOR`] (22).
+/// On Linux and Windows, checks only `platform`.
+pub fn resolve_plugin_archive(
+    files: &[String],
+    plugin: &str,
+    runtime: &str,
+    platform: &str,
+    darwin_major: Option<u32>,
+) -> Result<String> {
+    let is_zip = platform.starts_with("windows_");
+    let primary = plugin_archive_name(plugin, runtime, platform, is_zip);
+    if files.iter().any(|f| f == &primary) {
+        return Ok(primary);
+    }
+    if let Some(arch) = platform.strip_prefix("darwin_") {
+        if let Some(major) = darwin_major {
+            for k in (MIN_DARWIN_KERNEL_MAJOR..=major).rev() {
+                let candidate_platform = format!("darwin_{k}-{arch}");
+                let archive = plugin_archive_name(plugin, runtime, &candidate_platform, false);
+                if files.iter().any(|f| f == &archive) {
+                    return Ok(archive);
+                }
+            }
+        }
+    }
+    Err(Error::PluginNotPublished {
+        plugin: plugin.to_string(),
+        version: runtime.to_string(),
+        platform: platform.to_string(),
+        hint: String::new(),
+    })
 }
 
 /// Compute the plugin platform key for a given OS spec and target WasmEdge runtime version.
@@ -33,14 +86,12 @@ pub(crate) fn platform_for_release(
     match os.os_type {
         TargetOS::Darwin => {
             let darwin_arch = arch_to_darwin_string(&os.arch);
-            if let Some(ver) = &os.version {
-                if let Some((major, _rest)) = ver.split_once('.') {
-                    if !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()) {
-                        return Ok(format!("darwin_{major}-{darwin_arch}"));
-                    }
+            if files.is_empty() {
+                if let Some(major) = darwin_kernel_major(os) {
+                    return Ok(format!("darwin_{major}-{darwin_arch}"));
                 }
             }
-            // Fallback to generic darwin_<arch>
+            // Release-aware callers resolve darwin_<k>-<arch> per plugin.
             Ok(format!("darwin_{darwin_arch}"))
         }
         TargetOS::Windows => match os.arch {
@@ -66,4 +117,104 @@ pub fn linux_plugin_platform_key(os: &OsSpec, platform: LinuxPlatform) -> Result
         });
     }
     Ok(platform.key().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{plugin_archive_url, Checksums};
+    use crate::system::spec::LibcSpec;
+
+    fn darwin_os(arch: TargetArch, version: Option<&str>) -> OsSpec {
+        OsSpec {
+            os_type: TargetOS::Darwin,
+            arch,
+            distro: None,
+            version: version.map(str::to_owned),
+            kernel: None,
+            libc: LibcSpec {
+                kind: LibcKind::Unknown,
+                version: None,
+            },
+        }
+    }
+
+    #[test]
+    fn resolve_plugin_archive_handles_0_18_1_mixed_darwin_assets_and_agrees_with_url_and_checksum()
+    {
+        let tag = "0.18.1";
+        let files = vec![
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz".to_owned(),
+        ];
+        let os = darwin_os(TargetArch::Aarch64, Some("25.1.0"));
+        let major = darwin_kernel_major(&os);
+        assert_eq!(major, Some(25));
+
+        let ggml = resolve_plugin_archive(&files, "wasi_nn-ggml", tag, "darwin_arm64", major)
+            .expect("wasi_nn-ggml archive");
+        let image = resolve_plugin_archive(&files, "wasmedge_image", tag, "darwin_arm64", major)
+            .expect("wasmedge_image archive");
+
+        assert_eq!(ggml, files[0]);
+        assert_eq!(image, files[1]);
+
+        let digest = "ab".repeat(32);
+        let sums = Checksums::new(tag, format!("{digest}  {ggml}\n{digest}  {image}"));
+        assert_eq!(sums.get(&ggml).unwrap(), digest);
+        assert_eq!(sums.get(&image).unwrap(), digest);
+        assert_eq!(
+            plugin_archive_url(tag, &ggml).unwrap().as_str(),
+            "https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz"
+        );
+        assert_eq!(
+            plugin_archive_url(tag, &image).unwrap().as_str(),
+            "https://github.com/WasmEdge/WasmEdge/releases/download/0.18.1/WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-arm64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn resolve_plugin_archive_prefers_unversioned_darwin_when_both_exist() {
+        let tag = "0.18.1";
+        let files = vec![
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_25-arm64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_arm64.tar.gz".to_owned(),
+        ];
+        let archive =
+            resolve_plugin_archive(&files, "wasi_nn-ggml", tag, "darwin_arm64", Some(25)).unwrap();
+        assert_eq!(archive, files[1]);
+    }
+
+    #[test]
+    fn resolve_plugin_archive_stops_at_darwin_22_and_errors_on_no_match() {
+        let tag = "0.18.1";
+        let only_21 =
+            vec!["WasmEdge-plugin-wasmedge_image-0.18.1-darwin_21-arm64.tar.gz".to_owned()];
+        let err = resolve_plugin_archive(&only_21, "wasmedge_image", tag, "darwin_arm64", Some(25))
+            .unwrap_err();
+        assert!(matches!(err, Error::PluginNotPublished { .. }), "{err:?}");
+
+        let at_22 = vec!["WasmEdge-plugin-wasmedge_image-0.18.1-darwin_22-arm64.tar.gz".to_owned()];
+        let ok = resolve_plugin_archive(&at_22, "wasmedge_image", tag, "darwin_arm64", Some(25))
+            .unwrap();
+        assert_eq!(ok, at_22[0]);
+    }
+
+    #[test]
+    fn resolve_plugin_archive_supports_darwin_x86_64() {
+        let tag = "0.18.1";
+        let files = vec![
+            "WasmEdge-plugin-wasi_nn-ggml-0.18.1-darwin_x86_64.tar.gz".to_owned(),
+            "WasmEdge-plugin-wasmedge_image-0.18.1-darwin_24-x86_64.tar.gz".to_owned(),
+        ];
+        assert_eq!(
+            resolve_plugin_archive(&files, "wasi_nn-ggml", tag, "darwin_x86_64", Some(25)).unwrap(),
+            files[0]
+        );
+        assert_eq!(
+            resolve_plugin_archive(&files, "wasmedge_image", tag, "darwin_x86_64", Some(25))
+                .unwrap(),
+            files[1]
+        );
+    }
 }
