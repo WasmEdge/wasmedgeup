@@ -1,3 +1,10 @@
+## 0.3.1 (2026-12-28)
+
+### Fixes
+
+- avoid empty and repeated library path entries in env.sh (#397)
+- match macOS plugins to the installed runtime architecture (#442)
+
 ## 0.3.0 (2026-12-20)
 
 ### Breaking Changes

@@ -3631,7 +3631,7 @@ dependencies = [
 
 [[package]]
 name = "wasmedgeup"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "cap-primitives",
  "cap-std",
