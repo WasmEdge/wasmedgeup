@@ -91,11 +91,11 @@ async fn run_plugin_install_smoke(no_verify: bool) {
         .expect("resolve latest failed");
 
     let specs = system::detect();
-    let key = if matches!(specs.os.os_type, TargetOS::Linux | TargetOS::Ubuntu) {
+    let key = if cfg!(unix) {
         let marker = install_dir
             .join("versions")
             .join(resolved_version.to_string())
-            .join(wasmedgeup::constants::LINUX_BUILD_MARKER);
+            .join(wasmedgeup::constants::PLATFORM_MARKER);
         std::fs::read_to_string(marker)
             .unwrap()
             .trim_end()
@@ -208,6 +208,74 @@ async fn test_plugin_install_latest_runtime_no_verify() {
     run_plugin_install_smoke(true).await;
 }
 
+// 0.18.1 ships both Darwin architectures. Check the files directly so the
+// test can catch a successful download of the wrong plugin without Rosetta.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "downloads the 0.18.1 runtime and wasi_nn-ggml from GitHub Releases"]
+fn macos_plugin_and_reinstall_follow_the_selected_architecture() {
+    use std::{fs, process::Command};
+
+    let home = tempdir().unwrap();
+    let root = home.path().join("install");
+    let runtime = root.join("versions/0.18.1");
+    let marker = runtime.join(wasmedgeup::constants::PLATFORM_MARKER);
+    let arch = match TargetArch::default() {
+        TargetArch::Aarch64 => "x86_64",
+        TargetArch::X86_64 => "arm64",
+    };
+    let key = format!("darwin_{arch}");
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_wasmedgeup"))
+            .env("HOME", home.path())
+            .env("ZDOTDIR", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("SHELL", "/bin/sh")
+            .args(args)
+            .arg("--path")
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let check_arch = |path: &str| {
+        let result = Command::new("lipo")
+            .arg("-archs")
+            .arg(runtime.join(path))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{path}: {result:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).trim(),
+            arch,
+            "{path}"
+        );
+    };
+
+    run(&["install", "0.18.1", "--arch", arch]);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), format!("{key}\n"));
+    check_arch("bin/wasmedge");
+    let list = run(&[
+        "plugin",
+        "list",
+        "--runtime",
+        "0.18.1",
+        "--name",
+        "wasi_nn-ggml",
+    ]);
+    assert!(list.contains(&format!("Platform: {key}")), "{list}");
+    run(&["plugin", "install", "wasi_nn-ggml", "--runtime", "0.18.1"]);
+    check_arch("plugin/libwasmedgePluginWasiNN.dylib");
+
+    // Simulate a pre-record installation and migrate it without --arch.
+    fs::remove_file(&marker).unwrap();
+    run(&["install", "0.18.1"]);
+    assert_eq!(fs::read_to_string(marker).unwrap(), format!("{key}\n"));
+    check_arch("bin/wasmedge");
+    check_arch("plugin/libwasmedgePluginWasiNN.dylib");
+}
+
 #[tokio::test]
 #[serial]
 async fn test_plugin_install_rejects_unowned_semver_directory_before_download() {
@@ -247,12 +315,19 @@ async fn unpublished_plugin_hint(plugin: &str) -> String {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("wasmedge"), "runtime").unwrap();
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     std::fs::write(
         bin.parent()
             .unwrap()
-            .join(wasmedgeup::constants::LINUX_BUILD_MARKER),
-        format!("manylinux_2_28_{}\n", std::env::consts::ARCH),
+            .join(wasmedgeup::constants::PLATFORM_MARKER),
+        if cfg!(target_os = "macos") {
+            match TargetArch::default() {
+                TargetArch::Aarch64 => "darwin_arm64\n".to_owned(),
+                TargetArch::X86_64 => "darwin_x86_64\n".to_owned(),
+            }
+        } else {
+            format!("manylinux_2_28_{}\n", std::env::consts::ARCH)
+        },
     )
     .unwrap();
     let args = PluginInstallArgs {

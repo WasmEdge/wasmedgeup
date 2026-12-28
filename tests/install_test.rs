@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use semver::Version as SemVersion;
 use serial_test::serial;
 use tempfile::{tempdir, TempDir};
-use wasmedgeup::constants::LINUX_BUILD_MARKER;
+use wasmedgeup::constants::PLATFORM_MARKER;
 use wasmedgeup::target::TargetArch;
 use wasmedgeup::{
     api::{releases, ReleasesFilter, WasmEdgeApiClient},
@@ -85,10 +85,20 @@ async fn execute_install_test(
         .collect();
     assert!(!version_dirs.is_empty());
     for dir in version_dirs {
+        let marker = dir.join(PLATFORM_MARKER);
+        #[cfg(target_os = "macos")]
         assert_eq!(
-            dir.join(LINUX_BUILD_MARKER).is_file(),
+            std::fs::read_to_string(marker).unwrap(),
+            match TargetArch::default() {
+                TargetArch::Aarch64 => "darwin_arm64\n",
+                TargetArch::X86_64 => "darwin_x86_64\n",
+            }
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            marker.is_file(),
             cfg!(target_os = "linux"),
-            "Linux build marker in {}",
+            "{}",
             dir.display()
         );
     }

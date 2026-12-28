@@ -42,7 +42,7 @@ wasmedgeup should have the following commands:
   - Usage: `--os darwin`
   - Possible values: `linux`, `darwin` (macOS), `windows`, `ubuntu`.
 - `-a`, `--arch`
-  - Description: Overwrite the ARCH detection. If omitted, `wasmedgeup` auto-detects.
+  - Description: Select the runtime architecture. Fresh installs default to the host architecture. Reinstalls on Linux and macOS preserve the installed architecture.
   - Usage: `--arch aarch64`
   - Possible values: `x86_64`, `arm64`, `aarch64` (where `arm64` is synonymous with `aarch64`).
 
@@ -77,6 +77,21 @@ Runtime and plugin installs require a matching entry in the release's
 `SHA256SUM` by default. Some older releases lack checksums. Only use
 `--no-verify` if you accept the risk of skipping integrity verification.
 The flag leaves platform and version checks in place.
+
+###### macOS runtime architecture
+
+On macOS, the installer records `darwin_arm64` or `darwin_x86_64` in
+`versions/<version>/.wasmedgeup-platform`. Both `plugin list` and
+`plugin install` use the installed runtime's architecture. For example, on
+Apple Silicon, an Intel runtime installed with `--arch x86_64` uses Intel
+plugins. Reinstalling that version without `--arch` keeps it on x86_64.
+To change architectures, use a new `--path` or remove the version and its
+plugins before reinstalling.
+
+For older installations without a platform record, wasmedgeup reads the
+Mach-O header of `bin/wasmedge`. Plugin commands leave the record untouched.
+Reinstalling saves the detected architecture. If the executable does not
+identify a single supported architecture, use a fresh install path.
 
 ##### Command `List`
 

@@ -1,5 +1,5 @@
 use std::{
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -13,13 +13,13 @@ use crate::{
     commands::{
         resolve_normalized_install_path,
         runtime::{
-            installed_version_root, mutate_installation, record_platform, recorded_platform,
-            verify_version_directory, RecordedPlatform,
+            cap_file_matches, installed_version_root, legacy_darwin_platform, mutate_installation,
+            record_platform, recorded_platform, verify_version_directory, RecordedPlatform,
         },
     },
     constants::{
-        VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT, VERSION_STAGING_MARKER,
-        VERSION_STAGING_MARKER_CONTENT,
+        PLATFORM_MARKER, VERSION_INSTALL_MARKER, VERSION_INSTALL_MARKER_CONTENT,
+        VERSION_STAGING_MARKER, VERSION_STAGING_MARKER_CONTENT,
     },
     prelude::*,
     shell_utils,
@@ -56,7 +56,8 @@ pub struct InstallArgs {
 
     /// Set the target architecture for the WasmEdge runtime
     ///
-    /// Defaults to the recorded Linux architecture or the host architecture.
+    /// Reinstalls on Linux and macOS keep the installed architecture.
+    /// Fresh installs default to the host architecture.
     #[arg(short, long)]
     pub arch: Option<TargetArch>,
 
@@ -132,19 +133,16 @@ impl CommandExecutor for InstallArgs {
             }
             None => (self.os, self.arch.unwrap_or_default()),
         };
-        validate_runtime_target(&version, &os.unwrap_or_default(), &arch)?;
+        let target_os = os.unwrap_or_default();
+        validate_runtime_target(&version, &target_os, &arch)?;
         let asset = match installed {
             Some(RecordedPlatform::Linux(build)) => Asset::linux(&version, build),
             _ => ctx.client.runtime_asset(&version, os, arch).await?,
         };
-        let platform = match (asset.linux_platform, os) {
+        let platform = match (asset.linux_platform, target_os) {
             (Some(build), _) => Some(RecordedPlatform::Linux(build)),
-            (_, Some(TargetOS::Darwin)) if cfg!(target_os = "linux") => {
-                Some(RecordedPlatform::Darwin(arch))
-            }
-            (_, Some(TargetOS::Windows)) if cfg!(target_os = "linux") => {
-                Some(RecordedPlatform::Windows)
-            }
+            (_, TargetOS::Darwin) => Some(RecordedPlatform::Darwin(arch)),
+            (_, TargetOS::Windows) if cfg!(target_os = "linux") => Some(RecordedPlatform::Windows),
             _ => installed,
         };
         let checksum = if self.no_verify {
@@ -289,6 +287,16 @@ impl InstallArgs {
                 });
             }
             write_version_marker(&version_root, &version_dir)?;
+            // An older Mac installation may only have a Mach-O header to
+            // identify its architecture. Persist it before replacing the binary.
+            if let Some(platform @ RecordedPlatform::Darwin(_)) = current {
+                ensure_marker(
+                    &version_root,
+                    &version_dir,
+                    PLATFORM_MARKER,
+                    &format!("{}\n", platform.key()),
+                )?;
+            }
         }
 
         crate::fs::copy_tree_to_cap_dir(&source_dir, &version_root, &version_dir)?;
@@ -350,13 +358,17 @@ fn reinstall_platform(
     os: Option<TargetOS>,
     arch: Option<TargetArch>,
 ) -> Result<Option<RecordedPlatform>> {
-    let Some(installed) = recorded_platform(root)? else {
-        if cfg!(target_os = "linux") || matches!(os, Some(TargetOS::Linux | TargetOS::Ubuntu)) {
+    let installed = match recorded_platform(root)? {
+        Some(platform) => platform,
+        None if cfg!(target_os = "linux")
+            || matches!(os, Some(TargetOS::Linux | TargetOS::Ubuntu)) =>
+        {
             return Err(Error::UnknownPlatform {
                 version: version.to_string(),
             });
         }
-        return Ok(None);
+        None if cfg!(target_os = "macos") => legacy_darwin_platform(root, version)?,
+        None => return Ok(None),
     };
     let (installed_os, installed_arch) = installed.target();
     if os.is_some_and(|os| os != installed_os) || arch.is_some_and(|arch| arch != installed_arch) {
@@ -470,41 +482,35 @@ fn write_version_staging_marker(staging: &Dir) -> Result<()> {
 }
 
 fn valid_version_marker(version_dir: &Dir) -> std::io::Result<bool> {
-    let metadata = match version_dir.symlink_metadata(VERSION_INSTALL_MARKER) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() != VERSION_INSTALL_MARKER_CONTENT.len() as u64
-    {
-        return Ok(false);
-    }
-
-    let mut options = OpenOptions::new();
-    options.read(true)._cap_fs_ext_follow(FollowSymlinks::No);
-    let file = version_dir.open_with(VERSION_INSTALL_MARKER, &options)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != VERSION_INSTALL_MARKER_CONTENT.len() as u64 {
-        return Ok(false);
-    }
-    let mut content = Vec::with_capacity(VERSION_INSTALL_MARKER_CONTENT.len() + 1);
-    file.take(VERSION_INSTALL_MARKER_CONTENT.len() as u64 + 1)
-        .read_to_end(&mut content)?;
-    Ok(content == VERSION_INSTALL_MARKER_CONTENT.as_bytes())
+    cap_file_matches(
+        version_dir,
+        VERSION_INSTALL_MARKER,
+        VERSION_INSTALL_MARKER_CONTENT,
+    )
 }
 
 fn write_version_marker(version_dir: &Dir, version_dir_display: &Path) -> Result<()> {
-    match version_dir.symlink_metadata(VERSION_INSTALL_MARKER) {
-        Ok(_) if valid_version_marker(version_dir)? => return Ok(()),
+    ensure_marker(
+        version_dir,
+        version_dir_display,
+        VERSION_INSTALL_MARKER,
+        VERSION_INSTALL_MARKER_CONTENT,
+    )
+}
+
+/// Publish the complete marker atomically without replacing an existing record.
+fn ensure_marker(
+    version_dir: &Dir,
+    version_dir_display: &Path,
+    name: &str,
+    content: &str,
+) -> Result<()> {
+    match version_dir.symlink_metadata(name) {
+        Ok(_) if cap_file_matches(version_dir, name, content)? => return Ok(()),
         Ok(_) => {
             return Err(Error::InvalidPath {
-                path: version_dir_display
-                    .join(VERSION_INSTALL_MARKER)
-                    .display()
-                    .to_string(),
-                reason: "the wasmedgeup ownership marker is not a regular marker file".to_string(),
+                path: version_dir_display.join(name).display().to_string(),
+                reason: "invalid wasmedgeup marker file".to_string(),
             });
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -518,7 +524,7 @@ fn write_version_marker(version_dir: &Dir, version_dir_display: &Path) -> Result
         .create_new(true)
         ._cap_fs_ext_follow(FollowSymlinks::No);
     let mut file = marker_staging.open_with("marker", &options)?;
-    file.write_all(VERSION_INSTALL_MARKER_CONTENT.as_bytes())?;
+    file.write_all(content.as_bytes())?;
     file.sync_data()?;
     drop(file);
 
@@ -526,19 +532,16 @@ fn write_version_marker(version_dir: &Dir, version_dir_display: &Path) -> Result
         &marker_staging,
         Path::new("marker"),
         version_dir,
-        Path::new(VERSION_INSTALL_MARKER),
+        Path::new(name),
     ) {
         Ok(()) => {}
         Err(error)
-            if error.kind() == ErrorKind::AlreadyExists && valid_version_marker(version_dir)? => {}
+            if error.kind() == ErrorKind::AlreadyExists
+                && cap_file_matches(version_dir, name, content)? => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             return Err(Error::InvalidPath {
-                path: version_dir_display
-                    .join(VERSION_INSTALL_MARKER)
-                    .display()
-                    .to_string(),
-                reason: "the wasmedgeup ownership marker changed while it was being created"
-                    .to_string(),
+                path: version_dir_display.join(name).display().to_string(),
+                reason: "the wasmedgeup marker changed while it was being created".to_string(),
             });
         }
         Err(error) => return Err(error.into()),
@@ -556,6 +559,7 @@ fn write_version_marker(version_dir: &Dir, version_dir_display: &Path) -> Result
 mod tests {
     use super::*;
     use cap_std::ambient_authority;
+    use std::io::Read;
 
     #[test]
     fn intel_macos_release_cutoff() {
@@ -713,6 +717,30 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reinstall_preserves_the_architecture_of_an_unmarked_mac_runtime() {
+        use crate::commands::runtime::test_macho_header;
+        let root = cap_tempfile::tempdir(ambient_authority()).unwrap();
+        root.create_dir("bin").unwrap();
+        let version = semver::Version::new(0, 18, 1);
+        for (arch, other) in [
+            (TargetArch::X86_64, TargetArch::Aarch64),
+            (TargetArch::Aarch64, TargetArch::X86_64),
+        ] {
+            root.write("bin/wasmedge", test_macho_header(arch)).unwrap();
+            assert_eq!(
+                reinstall_platform(&root, &version, None, None).unwrap(),
+                Some(RecordedPlatform::Darwin(arch))
+            );
+            assert!(matches!(
+                reinstall_platform(&root, &version, Some(TargetOS::Darwin), Some(other)),
+                Err(Error::PlatformConflict { .. })
+            ));
+            assert!(!root.exists(PLATFORM_MARKER));
+        }
+    }
+
     #[test]
     fn foreign_targets_are_distinct_from_legacy_linux_installs() {
         let version = semver::Version::new(0, 18, 1);
@@ -733,6 +761,14 @@ mod tests {
                 reinstall_platform(&dir, &version, None, None).unwrap(),
                 Some(platform)
             );
+            let other = match arch {
+                TargetArch::Aarch64 => TargetArch::X86_64,
+                TargetArch::X86_64 => TargetArch::Aarch64,
+            };
+            assert!(matches!(
+                reinstall_platform(&dir, &version, None, Some(other)),
+                Err(Error::PlatformConflict { .. })
+            ));
             assert!(matches!(
                 reinstall_platform(&dir, &version, Some(TargetOS::Linux), None),
                 Err(Error::PlatformConflict { .. })

@@ -40,5 +40,8 @@ pub const VERSION_STAGING_MARKER: &str = ".wasmedgeup-version-staging";
 /// Exact staging marker contents, versioned for safe cleanup after interrupted installs.
 pub const VERSION_STAGING_MARKER_CONTENT: &str = "wasmedgeup-version-staging-v1\n";
 
-/// Exact release build, including foreign targets installed from a Linux host.
-pub const LINUX_BUILD_MARKER: &str = ".wasmedgeup-platform";
+/// Exact runtime build and architecture, including cross-installed targets.
+pub const PLATFORM_MARKER: &str = ".wasmedgeup-platform";
+
+/// Original public name for the platform record.
+pub use PLATFORM_MARKER as LINUX_BUILD_MARKER;
